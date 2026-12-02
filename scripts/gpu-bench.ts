@@ -4,8 +4,10 @@
 // Times Find all faces and Outlines on one photo, on the CPU and on every GPU execution provider
 // this ONNX Runtime build offers here, and prints the timings as tables.
 //   pnpm bench:gpu <photo.jpg> [--ep cpu,webgpu] [--runs 3] [--models selfie,yunet]
+//     [--steps faces,outlines,export]
 // A column can switch on speedups under test (src/main/faces/experiments.ts): --ep cpu,cpu+dehaze;
 // cpu+parallel3 runs the segmenter and DEIMv2 tiles on three model copies in worker threads.
+// Export pixelates the faces Find all faces found, as rectangles, and saves the photo.
 //   pnpm bench:gpu --check dml     loads each model on one provider with a few settings
 // Each column runs in its own process, so a driver that crashes takes only its own column down,
 // and the columns take turns, one run each.
@@ -20,6 +22,13 @@ import type { Point } from '../src/shared/types.ts';
 import { experiments } from '../src/main/faces/experiments.ts';
 import type { EpResult, Pass, PassResult, prepare, Step } from './gpu-bench-run.ts';
 
+/** What `--steps` takes: Outlines is two steps, and Export needs the faces Find all faces finds. */
+const STEP_CHOICES: Record<string, Step[]> = {
+  faces: ['findFaces'],
+  outlines: ['findPeople', 'trace'],
+  export: ['findFaces', 'export'],
+};
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const modelsDir = join(root, 'resources', 'models');
 const RESULT = '@@result ';
@@ -33,7 +42,7 @@ interface Ready {
 }
 
 /** One column's process: sets the column up, then answers `pass` and `finish` on stdin. */
-async function child(column: string, photo: string, only: string[]): Promise<void> {
+async function child(column: string, photo: string, only: string[], steps: Step[]): Promise<void> {
   const { createServer, createServerModuleRunner } = await import('vite');
   const server = await createServer({
     configFile: false,
@@ -48,7 +57,7 @@ async function child(column: string, photo: string, only: string[]): Promise<voi
   );
   const send = (value: unknown): Promise<void> =>
     new Promise((done) => process.stdout.write(`${MARK}${JSON.stringify(value)}\n`, () => done()));
-  const bench = await setUp(column, photo, modelsDir, only);
+  const bench = await setUp(column, photo, modelsDir, only, steps);
   await send({ width: bench.width, height: bench.height, openMs: bench.openMs } satisfies Ready);
   for await (const line of createInterface({ input: process.stdin })) {
     if (line === 'pass') await send(await bench.pass());
@@ -64,10 +73,10 @@ interface Running {
   ask(command?: string): Promise<unknown>;
 }
 
-function start(column: string, photo: string, only: string[]): Running {
+function start(column: string, photo: string, only: string[], steps: Step[]): Running {
   const proc = spawn(
     process.execPath,
-    [fileURLToPath(import.meta.url), '--child', column, photo, only.join(',')],
+    [fileURLToPath(import.meta.url), '--child', column, photo, only.join(','), steps.join(',')],
     { stdio: ['pipe', 'pipe', 'pipe'] },
   );
   proc.stdin.on('error', () => undefined);
@@ -114,8 +123,9 @@ async function runColumns(
   photo: string,
   passes: number,
   only: string[],
+  steps: Step[],
 ): Promise<Map<string, EpResult | string>> {
-  const running = new Map(columns.map((c) => [c, start(c, photo, only)]));
+  const running = new Map(columns.map((c) => [c, start(c, photo, only, steps)]));
   const failures = new Map<string, string>();
   const ready = new Map<string, Ready>();
   const runs = new Map<string, PassResult[]>(columns.map((c) => [c, []]));
@@ -146,7 +156,7 @@ async function runColumns(
   }
   for (const c of columns) {
     if (failures.has(c)) continue;
-    console.error(`  each model on its own: ${c}`);
+    console.error(steps.includes('trace') ? `  each model on its own: ${c}` : `  closing ${c}`);
     const r = await ask<Pick<EpResult, 'models' | 'onCpu'>>(c, 'finish');
     if (r) finished.set(c, r);
   }
@@ -296,9 +306,15 @@ const STEP_NAMES: Record<Step, string> = {
   findFaces: 'Find all faces',
   findPeople: 'Outlines: find people',
   trace: 'Outlines: trace',
+  export: 'Export',
 };
 
-function report(photo: string, results: Map<string, EpResult | string>, only: string[]): void {
+function report(
+  photo: string,
+  results: Map<string, EpResult | string>,
+  only: string[],
+  steps: Step[],
+): void {
   const eps = [...results.keys()];
   const ok = [...results.values()].filter((r): r is EpResult => typeof r !== 'string');
   const cpu = ok.find((r) => r.ep === 'cpu');
@@ -340,12 +356,13 @@ function report(photo: string, results: Map<string, EpResult | string>, only: st
   const cell = (r: EpResult | string, pick: (r: EpResult) => number, base?: number): string =>
     typeof r === 'string' ? 'failed' : `${seconds(pick(r))}${versus(pick(r), base)}`;
   const warm = (r: EpResult, s: Step, part: 'ms' | 'modelMs'): number =>
-    median(r.warm.map((p) => p.steps[s][part]));
+    median(r.warm.map((p) => p.steps[s]?.[part] ?? 0));
   const total = (p: Pass): number => Object.values(p.steps).reduce((sum, s) => sum + s.ms, 0);
 
   const rows: string[][] = [];
-  for (const s of Object.keys(STEP_NAMES) as Step[]) {
+  for (const s of (Object.keys(STEP_NAMES) as Step[]).filter((s) => steps.includes(s))) {
     for (const part of ['ms', 'modelMs'] as const) {
+      if (part === 'modelMs' && s === 'export') continue;
       const base = cpu && warm(cpu, s, part);
       rows.push([
         part === 'ms' ? STEP_NAMES[s] : '  in the models',
@@ -355,12 +372,12 @@ function report(photo: string, results: Map<string, EpResult | string>, only: st
   }
   const cpuAll = cpu && median(cpu.warm.map(total));
   rows.push([
-    'All three steps',
+    'All steps',
     ...eps.map((ep) => cell(results.get(ep)!, (r) => median(r.warm.map(total)), cpuAll)),
   ]);
   const cpuCold = cpu && total(cpu.cold);
   rows.push([
-    'All three, first run',
+    'All steps, first run',
     ...eps.map((ep) => cell(results.get(ep)!, (r) => total(r.cold), cpuCold)),
   ]);
   console.log(
@@ -369,18 +386,19 @@ function report(photo: string, results: Map<string, EpResult | string>, only: st
   console.log(table(['Step', ...eps], rows));
 
   const models = Object.keys(first!.models);
-  console.log('\nEach model on its own, median time per run\n');
-  console.log(
-    table(
-      ['Model', 'Input', 'Runs, all three steps', ...eps],
-      models.map((m) => [
-        m,
-        first!.models[m]!.input,
-        String(first!.warm[0]?.runs[m] ?? 0),
-        ...eps.map((ep) => cell(results.get(ep)!, (r) => r.models[m]!.ms, cpu?.models[m]!.ms)),
-      ]),
-    ),
-  );
+  if (models.length > 0) console.log('\nEach model on its own, median time per run\n');
+  if (models.length > 0)
+    console.log(
+      table(
+        ['Model', 'Input', 'Runs, all steps', ...eps],
+        models.map((m) => [
+          m,
+          first!.models[m]!.input,
+          String(first!.warm[0]?.runs[m] ?? 0),
+          ...eps.map((ep) => cell(results.get(ep)!, (r) => r.models[m]!.ms, cpu?.models[m]!.ms)),
+        ]),
+      ),
+    );
 
   if (!cpu) return;
   const found = (r: EpResult | string, pick: (r: EpResult) => Box[]): string =>
@@ -389,33 +407,44 @@ function report(photo: string, results: Map<string, EpResult | string>, only: st
       : r === cpu
         ? String(pick(r).length)
         : `${pick(r).length} (${matching(pick(r), pick(cpu))} same as CPU)`;
-  console.log('\nWhat each provider found\n');
-  console.log(
-    table(
-      ['Result', ...eps],
+  const each = (show: (r: EpResult) => string): string[] =>
+    eps.map((ep) => {
+      const r = results.get(ep)!;
+      return typeof r === 'string' ? 'failed' : show(r);
+    });
+  const rowsFound: string[][] = [];
+  if (steps.includes('findFaces')) {
+    rowsFound.push([
+      'Faces (Find all faces)',
+      ...eps.map((ep) => found(results.get(ep)!, (r) => r.found.faces)),
+    ]);
+  }
+  if (steps.includes('trace')) {
+    rowsFound.push(
+      ['People (Outlines)', ...eps.map((ep) => found(results.get(ep)!, (r) => r.found.people))],
       [
-        [
-          'Faces (Find all faces)',
-          ...eps.map((ep) => found(results.get(ep)!, (r) => r.found.faces)),
-        ],
-        ['People (Outlines)', ...eps.map((ep) => found(results.get(ep)!, (r) => r.found.people))],
-        [
-          'Outline shape, largest shift from CPU',
-          ...eps.map((ep) => {
-            const r = results.get(ep)!;
-            return typeof r === 'string' ? 'failed' : r === cpu ? '' : outlineShift(r, cpu);
-          }),
-        ],
-        [
-          'Outlines traced',
-          ...eps.map((ep) => {
-            const r = results.get(ep)!;
-            return typeof r === 'string' ? 'failed' : String(r.found.traced);
-          }),
-        ],
+        'Outline shape, largest shift from CPU',
+        ...each((r) => (r === cpu ? '' : outlineShift(r, cpu))),
       ],
-    ),
-  );
+      ['Outlines traced', ...each((r) => String(r.found.traced))],
+    );
+  }
+  if (steps.includes('export')) {
+    rowsFound.push([
+      'Exported file',
+      ...each((r) =>
+        !r.found.exported
+          ? 'no faces to export'
+          : r === cpu
+            ? ''
+            : r.found.exported === cpu.found.exported
+              ? 'same bytes as CPU'
+              : 'differs from CPU',
+      ),
+    ]);
+  }
+  console.log('\nWhat each provider found\n');
+  console.log(table(['Result', ...eps], rowsFound));
 }
 
 const CHECK_MODELS: { name: string; file: string; input: string; dims: number[] }[] = [
@@ -506,7 +535,10 @@ async function check(ep: string): Promise<void> {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args[0] === '--child') return child(args[1]!, args[2]!, args[3] ? args[3].split(',') : []);
+  if (args[0] === '--child') {
+    const split = (value: string | undefined): string[] => (value ? value.split(',') : []);
+    return child(args[1]!, args[2]!, split(args[3]), split(args[4]) as Step[]);
+  }
   if (args[0] === '--check-one') return checkOne(args[1]!, args[2]!, args[3] as CheckSetting);
   if (args[0] === '--check') return check(args[1] ?? 'dml');
 
@@ -523,10 +555,19 @@ async function main(): Promise<void> {
   const list = (value: string | undefined): string[] =>
     (value ?? '').split(/[\s,]+/).filter(Boolean);
   const only = list(option('--models')).map((m) => m.toLowerCase());
+  const stepChoice = list(option('--steps') ?? Object.keys(STEP_CHOICES).join(','));
+  const badSteps = stepChoice.filter((s) => !(s in STEP_CHOICES));
+  if (badSteps.length > 0) {
+    console.error(
+      `Unknown steps: ${badSteps.join(', ')}. Steps: ${Object.keys(STEP_CHOICES).join(', ')}.`,
+    );
+    process.exit(1);
+  }
+  const steps = [...new Set(stepChoice.flatMap((s) => STEP_CHOICES[s]!))];
   const photo = args[0] && resolve(args[0]);
   if (!photo || !existsSync(photo) || !Number.isInteger(passes) || passes < 1) {
     console.error(
-      'Usage: pnpm bench:gpu <photo.jpg> [--ep cpu,webgpu] [--runs 3] [--models selfie], or pnpm bench:gpu --check dml',
+      'Usage: pnpm bench:gpu <photo.jpg> [--ep cpu,webgpu] [--runs 3] [--models selfie] [--steps faces,outlines,export], or pnpm bench:gpu --check dml',
     );
     process.exit(1);
   }
@@ -558,7 +599,7 @@ async function main(): Promise<void> {
   );
   console.error(`Benchmarking ${eps.join(', ')} on ${basename(photo)}, ${passes} runs each`);
 
-  report(photo, await runColumns(eps, photo, passes, only), only);
+  report(photo, await runColumns(eps, photo, passes, only, steps), only, steps);
 }
 
 await main();

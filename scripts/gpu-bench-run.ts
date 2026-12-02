@@ -4,10 +4,13 @@
 // The measuring half of gpu-bench.ts: runs Find all faces and Outlines on one photo with every
 // model session forced onto one ONNX Runtime execution provider. Loaded through Vite, since the
 // app's modules import each other without file extensions.
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import * as ort from 'onnxruntime-node';
 import type { Point, Rect } from '../src/shared/types';
+import { exportEdit } from '../src/main/export-photo';
 import { detectFaces } from '../src/main/faces/detect';
 import { experiments, parallel, type Experiment } from '../src/main/faces/experiments';
 import { OUTLINE_MODELS, outlineModel } from '../src/main/faces/models';
@@ -15,6 +18,8 @@ import { traceOutlines, type TraceItem } from '../src/main/faces/outlines';
 import { findPeople, type Box, type Person } from '../src/main/faces/people';
 import { decodeCoefficients } from '../src/main/jpeg/decode';
 import { decodePlanes, planesToRgba } from '../src/main/jpeg/pixels';
+import { opFromAreas } from '../src/renderer/retouch';
+import { defaultBlockPx } from '../src/shared/block-size';
 import { modelPool, type ModelPool } from './gpu-bench-parallel';
 
 const YUNET = 'face_detection_yunet_2026may.onnx';
@@ -26,11 +31,11 @@ export const MODEL_NAMES: Record<string, string> = {
   [OUTLINE_MODELS.segmenter]: 'Selfie segmenter',
 };
 
-export const STEPS = ['findFaces', 'findPeople', 'trace'] as const;
+export const STEPS = ['findFaces', 'findPeople', 'trace', 'export'] as const;
 export type Step = (typeof STEPS)[number];
 
 export interface Pass {
-  steps: Record<Step, { ms: number; modelMs: number }>;
+  steps: Partial<Record<Step, { ms: number; modelMs: number }>>;
   /** Model runs in the whole pass, by model name. */
   runs: Record<string, number>;
 }
@@ -42,7 +47,14 @@ export interface EpResult {
   openMs: number;
   cold: Pass;
   warm: Pass[];
-  found: { faces: Box[]; people: Box[]; traced: number; outlines: (Point[] | null)[] };
+  found: {
+    faces: Box[];
+    people: Box[];
+    traced: number;
+    outlines: (Point[] | null)[];
+    /** SHA-256 of the exported file. */
+    exported?: string;
+  };
   /** Median milliseconds per run of each model on its own. */
   models: Record<string, { input: string; ms: number }>;
   /** Models the provider could not load, which ran on the CPU instead. */
@@ -170,6 +182,7 @@ export async function prepare(
   photoPath: string,
   modelsDir: string,
   only: readonly string[],
+  steps: readonly Step[],
 ): Promise<Column> {
   ort.env.logLevel = 'error';
   const [ep = 'cpu', ...tries] = column.split('+');
@@ -202,6 +215,8 @@ export async function prepare(
   };
   const whole: Rect = { type: 'rect', x: 0, y: 0, w: 1, h: 1 };
   const yunetPath = join(modelsDir, YUNET);
+  const exportDir = await mkdtemp(join(tmpdir(), 'pixlad-bench-'));
+  const exportSource = join(exportDir, basename(photoPath));
 
   return {
     width: img.width,
@@ -209,34 +224,61 @@ export async function prepare(
     openMs,
     async pass() {
       usage.clear();
-      const faces = await step(() =>
-        detectFaces(img.rgba, img.width, img.height, whole, { modelPath: yunetPath }),
+      const timed: Pass['steps'] = {};
+      const run = async <T>(name: Step, job: () => Promise<T>) => {
+        if (!steps.includes(name)) return undefined;
+        const result = await step(job);
+        timed[name] = { ms: result.ms, modelMs: result.modelMs };
+        return result.value;
+      };
+      const faces =
+        (await run('findFaces', () =>
+          detectFaces(img.rgba, img.width, img.height, whole, { modelPath: yunetPath }),
+        )) ?? [];
+      const people = (await run('findPeople', () => findPeople(img, whole, modelsDir))) ?? [];
+      const traced =
+        (await run('trace', () => traceOutlines(img, people.map(traceItem), modelsDir))) ?? [];
+      const op = opFromAreas(
+        faces.map((f) => ({
+          kind: 'face',
+          mode: 'add',
+          enabled: true,
+          face: { box: f.box, kind: f.kind ?? 'face', shape: 'rectangle' },
+        })),
+        defaultBlockPx(Math.max(img.width, img.height)),
+        0.15,
+        Math.max(img.width, img.height),
       );
-      const people = await step(() => findPeople(img, whole, modelsDir));
-      const traced = await step(() => traceOutlines(img, people.value.map(traceItem), modelsDir));
+      await copyFile(photoPath, exportSource);
+      const exported = await run('export', async () =>
+        faces.length > 0 ? exportEdit({ sourcePath: exportSource, op }) : undefined,
+      );
+      const bytes = exported && (await readFile(exported.path));
+      if (exported) await rm(exported.path);
       return {
         pass: {
-          steps: {
-            findFaces: { ms: faces.ms, modelMs: faces.modelMs },
-            findPeople: { ms: people.ms, modelMs: people.modelMs },
-            trace: { ms: traced.ms, modelMs: traced.modelMs },
-          },
+          steps: timed,
           runs: Object.fromEntries([...usage].map(([name, u]) => [name, u.runs])),
         },
         found: {
-          faces: faces.value.map((f) => ({
+          faces: faces.map((f) => ({
             x: f.box.x * img.width,
             y: f.box.y * img.height,
             w: f.box.w * img.width,
             h: f.box.h * img.height,
           })),
-          people: people.value.map((p) => p.box),
-          traced: traced.value.filter((o) => o !== undefined).length,
-          outlines: traced.value.map((o) => o ?? null),
+          people: people.map((p) => p.box),
+          traced: traced.filter((o) => o !== undefined).length,
+          outlines: traced.map((o) => o ?? null),
+          ...(bytes ? { exported: createHash('sha256').update(bytes).digest('hex') } : {}),
         },
       };
     },
     async finish() {
+      if (!steps.includes('trace')) {
+        await rm(exportDir, { recursive: true, force: true });
+        return { models: {}, onCpu: [...onCpu] };
+      }
       const yunet = await ort.InferenceSession.create(yunetPath, {
         graphOptimizationLevel: 'all',
       });
@@ -262,6 +304,7 @@ export async function prepare(
       };
       await Promise.all(opened.map((s) => s.release()));
       await pool?.close();
+      await rm(exportDir, { recursive: true, force: true });
       return { models, onCpu: [...onCpu] };
     },
   };

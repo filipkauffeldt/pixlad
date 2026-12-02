@@ -10,6 +10,8 @@ export const experiments = {
   buffers: false,
   /** Export decodes only the blocks the mosaic reads, not the whole photo. */
   region: false,
+  /** Export walks the coefficients once instead of twice, writing from a list of symbols. */
+  encoder: false,
 };
 
 export type Experiment = keyof typeof experiments;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
+import { experiments } from '../faces/experiments';
 import type { Component, Decoded } from './decode';
 import { ZIGZAG, type Segment } from './parse';
 import { COS } from './pixels';
@@ -207,6 +208,100 @@ function walk(decoded: Decoded, visit: Visit): void {
   }
 }
 
+/**
+ * Every symbol of the scan, in order, packed as `extra | symbol << 16 | ac << 24 | table << 25 |
+ * bits << 26`: one walk over the coefficients instead of one for counting and one for writing.
+ */
+function symbolsOf(decoded: Decoded): Uint32Array {
+  const comps = decoded.components;
+  let out = new Uint32Array(1 << 20);
+  let n = 0;
+  const preds = new Int32Array(comps.length);
+  for (let mr = 0; mr < decoded.mcusPerColumn; mr++) {
+    for (let mc = 0; mc < decoded.mcusPerLine; mc++) {
+      for (let ci = 0; ci < comps.length; ci++) {
+        const comp = comps[ci]!;
+        const c = comp.coeffs;
+        const table = ci === 0 ? 0 : 1 << 25;
+        for (let v = 0; v < comp.v; v++) {
+          for (let h = 0; h < comp.h; h++) {
+            if (n + 128 > out.length) {
+              const bigger = new Uint32Array(out.length * 2);
+              bigger.set(out);
+              out = bigger;
+            }
+            const off = ((mr * comp.v + v) * comp.stride + mc * comp.h + h) * 64;
+            const diff = c[off]! - preds[ci]!;
+            preds[ci] = c[off]!;
+            const s = 32 - Math.clz32(diff < 0 ? -diff : diff);
+            out[n++] = ((diff < 0 ? diff - 1 : diff) & 0xffff) | (s << 16) | table | (s << 26);
+            let run = 0;
+            for (let k = 1; k < 64; k++) {
+              const value = c[off + ZIGZAG[k]!]!;
+              if (value === 0) {
+                run++;
+                continue;
+              }
+              while (run > 15) {
+                out[n++] = (0xf0 << 16) | (1 << 24) | table;
+                run -= 16;
+              }
+              const size = 32 - Math.clz32(value < 0 ? -value : value);
+              out[n++] =
+                ((value < 0 ? value - 1 : value) & 0xffff) |
+                (((run << 4) | size) << 16) |
+                (1 << 24) |
+                table |
+                (size << 26);
+              run = 0;
+            }
+            if (run > 0) out[n++] = (1 << 24) | table;
+          }
+        }
+      }
+    }
+  }
+  return out.subarray(0, n);
+}
+
+/** The entropy-coded scan from `symbolsOf`, with byte stuffing and padding as `BitWriter` does it. */
+function writeSymbols(
+  symbols: Uint32Array,
+  dcTab: HuffEncoder[],
+  acTab: HuffEncoder[],
+): Uint8Array {
+  let out = new Uint8Array(1 << 20);
+  let len = 0;
+  let acc = 0;
+  let count = 0;
+  const put = (code: number, size: number): void => {
+    acc = (acc << size) | (code & ((1 << size) - 1));
+    count += size;
+    while (count >= 8) {
+      const byte = (acc >> (count - 8)) & 0xff;
+      out[len++] = byte;
+      if (byte === 0xff) out[len++] = 0;
+      count -= 8;
+    }
+    acc &= (1 << count) - 1;
+  };
+  for (const word of symbols) {
+    if (len + 16 > out.length) {
+      const bigger = new Uint8Array(out.length * 2);
+      bigger.set(out.subarray(0, len));
+      out = bigger;
+    }
+    const symbol = (word >>> 16) & 0xff;
+    const tab = ((word >>> 24) & 1 ? acTab : dcTab)[(word >>> 25) & 1]!;
+    const size = tab.sizes[symbol]!;
+    if (size > 0) put(tab.codes[symbol]!, size);
+    const bits = word >>> 26;
+    if (bits > 0) put(word & 0xffff, bits);
+  }
+  if (count > 0) put(0x7f, 8 - count);
+  return out.subarray(0, len);
+}
+
 function dht(cls: number, id: number, table: HuffEncoder): Segment {
   const payload = new Uint8Array(17 + table.values.length);
   payload[0] = (cls << 4) | id;
@@ -228,25 +323,39 @@ export function encodeCoefficients(decoded: Decoded, keptSegments: readonly Segm
   const nTables = comps.length === 1 ? 1 : 2;
   const dcFreq = [new Int32Array(257), new Int32Array(257)];
   const acFreq = [new Int32Array(257), new Int32Array(257)];
-  walk(decoded, {
-    dc: (t, symbol) => void dcFreq[t]![symbol]!++,
-    ac: (t, symbol) => void acFreq[t]![symbol]!++,
-  });
-  const dcTab = dcFreq.slice(0, nTables).map(optimalTable);
-  const acTab = acFreq.slice(0, nTables).map(optimalTable);
+  let entropy: Uint8Array;
+  let dcTab: HuffEncoder[];
+  let acTab: HuffEncoder[];
+  if (experiments.encoder) {
+    const symbols = symbolsOf(decoded);
+    for (const word of symbols) {
+      const freq = ((word >>> 24) & 1 ? acFreq : dcFreq)[(word >>> 25) & 1]!;
+      freq[(word >>> 16) & 0xff]!++;
+    }
+    dcTab = dcFreq.slice(0, nTables).map(optimalTable);
+    acTab = acFreq.slice(0, nTables).map(optimalTable);
+    entropy = writeSymbols(symbols, dcTab, acTab);
+  } else {
+    walk(decoded, {
+      dc: (t, symbol) => void dcFreq[t]![symbol]!++,
+      ac: (t, symbol) => void acFreq[t]![symbol]!++,
+    });
+    dcTab = dcFreq.slice(0, nTables).map(optimalTable);
+    acTab = acFreq.slice(0, nTables).map(optimalTable);
 
-  const writer = new BitWriter();
-  walk(decoded, {
-    dc(t, symbol, bits, extra) {
-      writer.write(dcTab[t]!.codes[symbol]!, dcTab[t]!.sizes[symbol]!);
-      writer.write(extra, bits);
-    },
-    ac(t, symbol, bits, extra) {
-      writer.write(acTab[t]!.codes[symbol]!, acTab[t]!.sizes[symbol]!);
-      writer.write(extra, bits);
-    },
-  });
-  const entropy = writer.finish();
+    const writer = new BitWriter();
+    walk(decoded, {
+      dc(t, symbol, bits, extra) {
+        writer.write(dcTab[t]!.codes[symbol]!, dcTab[t]!.sizes[symbol]!);
+        writer.write(extra, bits);
+      },
+      ac(t, symbol, bits, extra) {
+        writer.write(acTab[t]!.codes[symbol]!, acTab[t]!.sizes[symbol]!);
+        writer.write(extra, bits);
+      },
+    });
+    entropy = writer.finish();
+  }
 
   const wide = [...decoded.header.quant.values()].some((q) => q.some((v) => v > 255));
   const sof = new Uint8Array(6 + comps.length * 3);

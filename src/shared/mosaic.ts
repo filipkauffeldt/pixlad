@@ -204,6 +204,31 @@ function mosaicClass(
   }
 }
 
+/** Pixels from `x0, y0` up to (not including) `x1, y1`. */
+export interface PixelBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/**
+ * The pixels `renderMosaic` reads for `op`: each shape out to the edges of its mosaic blocks, since
+ * a block's colour is the average of all its pixels.
+ */
+export function mosaicReads(op: MosaicOp, width: number, height: number): PixelBox[] {
+  return op.areas.filter(isAdded).map(({ shape }) => {
+    const size = blockSizeForShape(shape, op.blockSizeRel, width, height);
+    const b = shapeBounds(shape);
+    return {
+      x0: clamp(Math.floor(Math.floor(b.x * width) / size) * size, 0, width),
+      y0: clamp(Math.floor(Math.floor(b.y * height) / size) * size, 0, height),
+      x1: clamp(Math.ceil(Math.ceil((b.x + b.w) * width) / size) * size, 0, width),
+      y1: clamp(Math.ceil(Math.ceil((b.y + b.h) * height) / size) * size, 0, height),
+    };
+  });
+}
+
 /**
  * Pixelate the op's areas of `rgba` (read only) into a patch, or undefined when nothing is covered.
  *

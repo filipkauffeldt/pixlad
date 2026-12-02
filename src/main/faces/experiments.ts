@@ -8,6 +8,8 @@ export const experiments = {
   dehaze: false,
   /** YuNet input tensors from a pool instead of a new 5 MB array per run. */
   buffers: false,
+  /** Export decodes only the blocks the mosaic reads, not the whole photo. */
+  region: false,
 };
 
 export type Experiment = keyof typeof experiments;

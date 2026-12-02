@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
+import type { PixelBox } from '../../shared/mosaic';
 import type { Component, Decoded } from './decode';
-import { storedToOriented } from './parse';
+import { orientedToStored, storedToOriented } from './parse';
 
 // Orthonormal 8-point DCT basis: COS[x * 8 + u] = c(u)/2 * cos((2x+1) u pi / 16).
 export const COS = new Float64Array(64);
@@ -64,19 +65,51 @@ export interface Plane {
   height: number;
 }
 
-/** Decode every component to its own sample plane, padded to whole MCUs. */
-export function decodePlanes(decoded: Decoded): Plane[] {
-  return decoded.components.map((comp) => planeOf(decoded, comp));
+/**
+ * The stored image in cells of `8 * hmax` by `8 * vmax` pixels, so each block of every component
+ * lies in one cell, and which cells to decode.
+ */
+export interface Cells {
+  across: number;
+  down: number;
+  wanted: Uint8Array;
 }
 
-function planeOf(decoded: Decoded, comp: Component): Plane {
+/** The cells holding the pixels of `boxes`, which are in the upright image. */
+export function cellsFor(decoded: Decoded, boxes: readonly PixelBox[]): Cells {
+  const { width, height, hmax, vmax } = decoded.header.frame;
+  const across = Math.max(...decoded.components.map((c) => Math.ceil(c.stride / c.h)));
+  const down = Math.max(...decoded.components.map((c) => Math.ceil(c.rows / c.v)));
+  const wanted = new Uint8Array(across * down);
+  const orientation = decoded.header.orientation;
+  for (const box of boxes) {
+    if (box.x1 <= box.x0 || box.y1 <= box.y0) continue;
+    const [ax, ay] = orientedToStored(orientation, box.x0, box.y0, width, height);
+    const [bx, by] = orientedToStored(orientation, box.x1 - 1, box.y1 - 1, width, height);
+    const c0 = Math.floor(Math.min(ax, bx) / (8 * hmax));
+    const c1 = Math.floor(Math.max(ax, bx) / (8 * hmax));
+    const r0 = Math.floor(Math.min(ay, by) / (8 * vmax));
+    const r1 = Math.floor(Math.max(ay, by) / (8 * vmax));
+    for (let r = r0; r <= r1; r++) wanted.fill(1, r * across + c0, r * across + c1 + 1);
+  }
+  return { across, down, wanted };
+}
+
+/** Decode every component to its own sample plane, padded to whole MCUs; with `cells`, only those. */
+export function decodePlanes(decoded: Decoded, cells?: Cells): Plane[] {
+  return decoded.components.map((comp) => planeOf(decoded, comp, cells));
+}
+
+function planeOf(decoded: Decoded, comp: Component, cells: Cells | undefined): Plane {
   const quant = decoded.header.quant.get(comp.tq);
   if (!quant) throw new Error('JPEG has no quantization table for a component');
   const width = comp.stride * 8;
   const height = comp.rows * 8;
   const data = new Uint8Array(width * height);
   for (let row = 0; row < comp.rows; row++) {
+    const cellRow = cells && Math.floor(row / comp.v) * cells.across;
     for (let col = 0; col < comp.stride; col++) {
+      if (cells && !cells.wanted[cellRow! + Math.floor(col / comp.h)]) continue;
       idctBlock(comp.coeffs, (row * comp.stride + col) * 64, quant, data, width, col * 8, row * 8);
     }
   }
@@ -87,19 +120,49 @@ function planeOf(decoded: Decoded, comp: Component): Plane {
  * Upright RGBA of the decoded image: chroma replicated (nearest), JFIF YCbCr to RGB, EXIF
  * orientation applied. No colour management: values are exactly what the file stores.
  */
-export function planesToRgba(decoded: Decoded, planes: Plane[]): Uint8Array {
+export function planesToRgba(decoded: Decoded, planes: Plane[], cells?: Cells): Uint8Array {
+  const { width, height, hmax, vmax } = decoded.header.frame;
+  const swap = decoded.header.orientation >= 5;
+  const out = new Uint8Array(width * height * 4);
+  if (!cells) {
+    toRgba(decoded, planes, out, swap ? height : width, 0, 0, width, height);
+    return out;
+  }
+  const cellWidth = 8 * hmax;
+  const cellHeight = 8 * vmax;
+  for (let r = 0; r < cells.down; r++) {
+    for (let c = 0; c < cells.across; c++) {
+      if (!cells.wanted[r * cells.across + c]) continue;
+      const x0 = c * cellWidth;
+      const y0 = r * cellHeight;
+      if (x0 >= width || y0 >= height) continue;
+      const x1 = Math.min(width, x0 + cellWidth);
+      const y1 = Math.min(height, y0 + cellHeight);
+      toRgba(decoded, planes, out, swap ? height : width, x0, y0, x1, y1);
+    }
+  }
+  return out;
+}
+
+function toRgba(
+  decoded: Decoded,
+  planes: Plane[],
+  out: Uint8Array,
+  outWidth: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): void {
   const { frame, orientation } = decoded.header;
   const { width, height, hmax, vmax } = frame;
-  const swap = orientation >= 5;
-  const outWidth = swap ? height : width;
-  const out = new Uint8Array(outWidth * (swap ? width : height) * 4);
   const y = planes[0]!;
   const cb = planes[1];
   const cr = planes[2];
   const hx = frame.components.map((c) => hmax / c.h);
   const vy = frame.components.map((c) => vmax / c.v);
-  for (let row = 0; row < height; row++) {
-    for (let col = 0; col < width; col++) {
+  for (let row = y0; row < y1; row++) {
+    for (let col = x0; col < x1; col++) {
       const lum = y.data[row * y.width + col]!;
       let r = lum;
       let g = lum;
@@ -119,7 +182,6 @@ export function planesToRgba(decoded: Decoded, planes: Plane[]): Uint8Array {
       out[at + 3] = 255;
     }
   }
-  return out;
 }
 
 export const clamp8 = (v: number): number => (v < 0 ? 0 : v > 255 ? 255 : Math.round(v));

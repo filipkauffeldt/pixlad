@@ -5,14 +5,15 @@ import { constants } from 'node:fs';
 import { access, open, readFile, rename, rm, stat, utimes } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import type { ExportTarget } from '../shared/ipc';
-import { renderMosaic } from '../shared/mosaic';
+import { mosaicReads, renderMosaic } from '../shared/mosaic';
 import type { MosaicOp } from '../shared/types';
 import { chooseEditPath, type WrittenEdit } from './edit-path';
+import { experiments } from './faces/experiments';
 import { decodeCoefficients } from './jpeg/decode';
 import { encodeCoefficients } from './jpeg/encode';
 import { scrubSegments } from './jpeg/metadata';
 import { iccProfile } from './jpeg/parse';
-import { decodePlanes, planesToRgba } from './jpeg/pixels';
+import { cellsFor, decodePlanes, planesToRgba } from './jpeg/pixels';
 import { inspectJpegPreviews, EmbeddedPreviewError } from './jpeg/previews';
 import { applyPatchToCoefficients } from './jpeg/recode';
 
@@ -103,13 +104,11 @@ export async function exportEdit(request: ExportRequest): Promise<ExportResult> 
   const decoded = decodeCoefficients(source);
   const { frame, orientation } = decoded.header;
   const swap = orientation >= 5;
-  const planes = decodePlanes(decoded);
-  const patch = renderMosaic(
-    planesToRgba(decoded, planes),
-    swap ? frame.height : frame.width,
-    swap ? frame.width : frame.height,
-    op,
-  );
+  const width = swap ? frame.height : frame.width;
+  const height = swap ? frame.width : frame.height;
+  const cells = experiments.region ? cellsFor(decoded, mosaicReads(op, width, height)) : undefined;
+  const planes = decodePlanes(decoded, cells);
+  const patch = renderMosaic(planesToRgba(decoded, planes, cells), width, height, op);
   if (!patch) throw new ExportFailure(`${name}: there is no mosaic to export`);
 
   const blocksRewritten = applyPatchToCoefficients(decoded, planes, patch);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
+import { commentCarriesImage } from './embedded-images';
 import type { Segment } from './parse';
 import {
   canBeAttribute,
@@ -33,7 +34,10 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
   const removed: string[] = [];
   for (const segment of segments) {
     const { marker, payload } = segment;
-    if (marker === 0xfe || (marker >= 0xdb && marker <= 0xdb)) {
+    if (marker === 0xfe) {
+      if (commentCarriesImage(payload)) removed.push('comment with an embedded image');
+      else kept.push(segment);
+    } else if (marker === 0xdb) {
       kept.push(segment);
     } else if (marker === 0xe0) {
       if (startsWith(payload, 'JFIF\0') && payload.length >= 14) {

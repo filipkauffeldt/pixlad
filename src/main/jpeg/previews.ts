@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
 import { readFile } from 'node:fs/promises';
-import { hasBase64Image } from './embedded-images';
+import { commentCarriesImage, hasBase64Image } from './embedded-images';
 import { canBeAttribute, escapeRegExp, googleImageProperties } from './xmp-names';
 
 // Ported from editing-experiment packages/export (GPL-3.0-or-later). It is an allowlist: only
@@ -18,6 +18,7 @@ export type PreviewFindingKind =
   | 'photoshop-thumbnail'
   | 'xmp-thumbnail'
   | 'xmp-embedded-image'
+  | 'comment-embedded-image'
   | 'jfif-thumbnail'
   | 'unexpected-app'
   | 'unexpected-app0'
@@ -51,6 +52,7 @@ export class EmbeddedPreviewError extends Error {
 const SOI = 0xffd8;
 const EOI = 0xd9;
 const SOS = 0xda;
+const COM = 0xfe;
 
 const EXIF_HEADER = Buffer.from('Exif\0\0', 'latin1');
 const XMP_STANDARD = 'http://ns.adobe.com/xap/1.0/';
@@ -145,6 +147,9 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
     offset += length;
 
     if (marker >= 0xe0 && marker <= 0xef) inspectAppSegment(marker, payload, findings);
+    if (marker === COM && commentCarriesImage(payload)) {
+      findings.push({ kind: 'comment-embedded-image', detail: 'comment holds an image' });
+    }
 
     if (marker === SOS) {
       const eoi = findEoi(data, offset);

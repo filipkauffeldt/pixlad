@@ -31,3 +31,11 @@ export function hasBase64Image(text: string): boolean {
   }
   return false;
 }
+
+/** A comment segment that holds a JPEG or PNG as raw bytes, or any image as base64 text. */
+export function commentCarriesImage(payload: Uint8Array): boolean {
+  const text = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString(
+    'latin1',
+  );
+  return text.includes(PREFIXES[0]!) || text.includes(PREFIXES[1]!) || hasBase64Image(text);
+}

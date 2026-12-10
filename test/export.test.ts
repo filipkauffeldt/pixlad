@@ -668,3 +668,51 @@ describe('XMP that embeds an image', () => {
     expect(inspectJpegPreviews(out)).toEqual([]);
   });
 });
+
+describe('JPEG comments that carry an image', () => {
+  const comment = (payload: Buffer): RawSegment => ({ marker: 0xfe, payload });
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    randomBytes(400),
+  ]);
+  let original: Buffer;
+  let base: Buffer;
+  beforeAll(async () => {
+    original = await encodeJpeg(syntheticPhoto(160, 120), { quality: 80 });
+    base = await encodeJpeg(syntheticPhoto(64, 48));
+  });
+
+  const keptComments = (segment: RawSegment): Buffer[] =>
+    scrubSegments(parseHeader(withSegments(base, [segment])).segments)
+      .segments.filter((s) => s.marker === 0xfe)
+      .map((s) => Buffer.from(s.payload));
+
+  const kinds = (segment: RawSegment): string[] =>
+    inspectJpegPreviews(withSegments(base, [segment])).map((f) => f.kind);
+
+  it('flags raw image bytes and base64 images in a comment', () => {
+    const base64 = original.toString('base64');
+    for (const payload of [
+      Buffer.concat([Buffer.from('shot on a phone '), original]),
+      Buffer.concat([Buffer.from('shot on a phone '), png]),
+      Buffer.from(base64),
+      Buffer.from(base64.replace(/.{76}/g, '$&\n')),
+      Buffer.from(png.toString('base64')),
+    ]) {
+      expect(kinds(comment(payload))).toContain('comment-embedded-image');
+    }
+  });
+
+  it('keeps an ordinary comment byte for byte', () => {
+    const ordinary = comment(Buffer.from('Holiday 2024, edited in pixlad. '.repeat(40)));
+    expect(kinds(ordinary)).toEqual([]);
+    expect(keptComments(ordinary)).toEqual([ordinary.payload]);
+  });
+
+  it('drops a comment that carries an image, so the export is clean', () => {
+    const carrier = comment(Buffer.from(original.toString('base64')));
+    expect(keptComments(carrier)).toEqual([]);
+    const result = scrubSegments(parseHeader(withSegments(base, [carrier])).segments);
+    expect(result.removed).toEqual(['comment with an embedded image']);
+  });
+});

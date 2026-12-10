@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportEdit, ExportFailure } from '../src/main/export-photo';
 import { hasBase64Image } from '../src/main/jpeg/embedded-images';
 import { iccProfile, parseHeader } from '../src/main/jpeg/parse';
-import { scrubSegments, scrubXmp } from '../src/main/jpeg/metadata';
+import { scrubExif, scrubSegments, scrubXmp } from '../src/main/jpeg/metadata';
 import { inspectJpegPreviews } from '../src/main/jpeg/previews';
 import { rasterizeRectPixels } from '../src/shared/mask';
 import type { MosaicOp } from '../src/shared/types';
@@ -20,15 +20,19 @@ import {
   decodeRaw,
   encodeJpeg,
   exifSegment,
+  exifWithRawPreview,
   googleStandardXmp,
   splitExtendedXmp,
   iccSegments,
   iptcSegment,
   jfifSegment,
   mpfSegment,
+  rawPreviewChunk,
+  segment,
   syntheticPhoto,
   withSegments,
   xmpSegment,
+  type RawPreviewExifOptions,
   type RawSegment,
   type Rgb,
 } from './helpers/fixtures';
@@ -55,6 +59,14 @@ async function write(jpeg: Buffer, name = `photo-${++counter}.jpg`): Promise<str
   const path = join(dir, name);
   await writeFile(path, jpeg);
   return path;
+}
+
+function jpegWithApp1(payload: Uint8Array): Buffer {
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    segment(0xe1, Buffer.from(payload)),
+    Buffer.from([0xff, 0xd9]),
+  ]);
 }
 
 /** Pixels (in the decoded, stored frame) inside the mosaic mask, and a ring around it. */
@@ -274,6 +286,60 @@ describe('the ICC profile and metadata', () => {
       expect(compare(before, after, inQuarter).max).toBeGreaterThan(10);
     });
   }
+});
+
+const rawPreviewPlacements: Array<
+  { name: string } & Pick<RawPreviewExifOptions, 'where' | 'tiles'>
+> = [
+  { name: 'IFD0 strips', where: 'ifd0' },
+  { name: 'IFD0 tiles', where: 'ifd0', tiles: true },
+  { name: 'SubIFD strips', where: 'subifd' },
+  { name: 'IFD1 strips', where: 'ifd1' },
+  { name: 'IFD1 tiles', where: 'ifd1', tiles: true },
+];
+
+const containsChunk = (data: Uint8Array, index: number): boolean =>
+  Buffer.from(data).includes(rawPreviewChunk(index));
+
+describe('uncompressed image data in EXIF', () => {
+  for (const placement of rawPreviewPlacements) {
+    for (const chunks of [1, 2, 3]) {
+      for (const type of [3, 4] as const) {
+        for (const bigEndian of [false, true]) {
+          const label = `${placement.name}, ${chunks} chunk(s), ${type === 3 ? 'SHORT' : 'LONG'}, ${bigEndian ? 'big' : 'little'}-endian`;
+          it(`is zeroed and unlisted: ${label}`, () => {
+            const { payload } = exifWithRawPreview({ ...placement, chunks, type, bigEndian });
+            for (let i = 0; i < chunks; i++) expect(containsChunk(payload, i)).toBe(true);
+
+            const scrubbed = scrubExif(payload);
+
+            for (let i = 0; i < chunks; i++) expect(containsChunk(scrubbed.payload, i)).toBe(false);
+            expect(scrubbed.removed).toContain('EXIF preview');
+            expect(inspectJpegPreviews(jpegWithApp1(scrubbed.payload))).toEqual([]);
+          });
+        }
+      }
+    }
+  }
+
+  it('never throws on a truncated block', () => {
+    const { payload } = exifWithRawPreview({ where: 'ifd1', chunks: 3, type: 3 });
+    for (let length = 0; length <= payload.length; length++) {
+      expect(() => scrubExif(payload.subarray(0, length))).not.toThrow();
+    }
+  });
+
+  it('is not written by an export of a source whose thumbnail is several uncompressed strips', async () => {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [exifWithRawPreview({ where: 'ifd1', chunks: 3, type: 4 })]);
+    const source = await write(jpeg);
+
+    const result = await exportEdit({ sourcePath: source, op });
+
+    const written = await readFile(result.path);
+    for (let i = 0; i < 3; i++) expect(containsChunk(written, i)).toBe(false);
+    expect(inspectJpegPreviews(written)).toEqual([]);
+  });
 });
 
 describe('the source file and the target', () => {

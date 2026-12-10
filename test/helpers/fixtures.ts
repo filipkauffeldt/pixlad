@@ -268,6 +268,101 @@ export function exifSegment(options: ExifOptions = {}): RawSegment {
   return { marker: 0xe1, payload: Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), ...parts]) };
 }
 
+export interface RawPreviewExifOptions {
+  /** The IFD that carries the strip or tile tags. */
+  where: 'ifd0' | 'subifd' | 'ifd1';
+  tiles?: boolean;
+  chunks: number;
+  /** TIFF type of the offset and byte-count arrays: 3 = SHORT, 4 = LONG. */
+  type: 3 | 4;
+  bigEndian?: boolean;
+}
+
+/** The pixel bytes of one strip or tile; each chunk has its own value, so each can be searched for. */
+export function rawPreviewChunk(index: number): Buffer {
+  return Buffer.alloc(24, 0x60 + index);
+}
+
+interface IfdEntry {
+  tag: number;
+  type: 3 | 4;
+  values: number[];
+}
+
+/** An EXIF block with uncompressed image data in strips or tiles, as a thumbnail or preview. */
+export function exifWithRawPreview(options: RawPreviewExifOptions): RawSegment {
+  const { where, tiles = false, chunks: chunkCount, type, bigEndian = false } = options;
+  const chunks = Array.from({ length: chunkCount }, (_, i) => rawPreviewChunk(i));
+  const unit = (t: number): number => (t === 3 ? 2 : 4);
+  const arraySize = (e: IfdEntry): number => {
+    const size = e.values.length * unit(e.type);
+    return size > 4 ? size : 0;
+  };
+  const ifdSize = (entries: IfdEntry[]): number =>
+    2 + entries.length * 12 + 4 + entries.reduce((sum, e) => sum + arraySize(e), 0);
+  const imageTags = (offsets: number[]): IfdEntry[] => [
+    { tag: 0x100, type: 3, values: [8] },
+    { tag: 0x101, type: 3, values: [8] },
+    { tag: 0x103, type: 3, values: [1] },
+    { tag: 0x106, type: 3, values: [2] },
+    { tag: tiles ? 0x144 : 0x111, type, values: offsets },
+    { tag: tiles ? 0x145 : 0x117, type, values: offsets.map(() => chunks[0]!.length) },
+  ];
+
+  const orientation: IfdEntry = { tag: 0x112, type: 3, values: [1] };
+  const ifd0Entries = (offsets: number[], imageIfdAt: number): IfdEntry[] => {
+    const entries = [orientation];
+    if (where === 'ifd0') entries.push(...imageTags(offsets));
+    if (where === 'subifd') entries.push({ tag: 0x14a, type: 4, values: [imageIfdAt] });
+    return entries.sort((a, b) => a.tag - b.tag);
+  };
+
+  const unplaced = chunks.map(() => 0);
+  const ifd0At = 8;
+  const imageIfdAt = ifd0At + ifdSize(ifd0Entries(unplaced, 0));
+  const imageIfdSize = where === 'ifd0' ? 0 : ifdSize(imageTags(unplaced));
+  let dataAt = imageIfdAt + imageIfdSize;
+  const offsets = chunks.map((chunk) => {
+    const at = dataAt;
+    dataAt += chunk.length;
+    return at;
+  });
+
+  const tiff = Buffer.alloc(dataAt);
+  const w16 = (value: number, at: number): void =>
+    void (bigEndian ? tiff.writeUInt16BE(value, at) : tiff.writeUInt16LE(value, at));
+  const w32 = (value: number, at: number): void =>
+    void (bigEndian ? tiff.writeUInt32BE(value, at) : tiff.writeUInt32LE(value, at));
+  const writeValue = (t: number, value: number, at: number): void =>
+    t === 3 ? w16(value, at) : w32(value, at);
+  tiff.write(bigEndian ? 'MM' : 'II', 0, 'latin1');
+  w16(42, 2);
+  w32(ifd0At, 4);
+
+  const writeIfd = (at: number, entries: IfdEntry[], next: number): void => {
+    w16(entries.length, at);
+    let arrayAt = at + 2 + entries.length * 12 + 4;
+    entries.forEach((e, i) => {
+      const entryAt = at + 2 + i * 12;
+      w16(e.tag, entryAt);
+      w16(e.type, entryAt + 2);
+      w32(e.values.length, entryAt + 4);
+      if (arraySize(e) === 0) {
+        e.values.forEach((v, n) => writeValue(e.type, v, entryAt + 8 + n * unit(e.type)));
+      } else {
+        w32(arrayAt, entryAt + 8);
+        e.values.forEach((v, n) => writeValue(e.type, v, arrayAt + n * unit(e.type)));
+        arrayAt += arraySize(e);
+      }
+    });
+    w32(next, at + 2 + entries.length * 12);
+  };
+  writeIfd(ifd0At, ifd0Entries(offsets, imageIfdAt), where === 'ifd1' ? imageIfdAt : 0);
+  if (where !== 'ifd0') writeIfd(imageIfdAt, imageTags(offsets), 0);
+  chunks.forEach((chunk, i) => chunk.copy(tiff, offsets[i]!));
+  return { marker: 0xe1, payload: Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]) };
+}
+
 // --------------------------------------------------------------------- IPTC, XMP, MPF, JFIF
 
 export function iptcSegment(options: { photoshopThumbnail?: Buffer } = {}): RawSegment {

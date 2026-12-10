@@ -193,6 +193,9 @@ function resource(id: number, nameField: Uint8Array, data: Buffer): Buffer {
 
 // ------------------------------------------------------------------------------------- EXIF
 
+const IMAGE_DATA_TAGS = new Set([0x111, 0x117, 0x144, 0x145]);
+const DOOMED_TAGS = new Set([0x201, 0x202, 0x2e, 0xc51b, ...IMAGE_DATA_TAGS]);
+
 const TYPE_SIZE: Record<number, number> = {
   1: 1,
   2: 1,
@@ -239,6 +242,33 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     return type === 3 ? u16(entry + 8) : u32(entry + 8);
   };
 
+  const valuesAt = (entry: number): number[] => {
+    const type = u16(entry + 2);
+    const unit = type === 3 ? 2 : type === 4 ? 4 : 0;
+    const count = u32(entry + 4);
+    const size = unit * count;
+    const base = size <= 4 ? entry + 8 : u32(entry + 8);
+    if (unit === 0 || count === 0 || base < 0 || base + size > tiff.length) return [];
+    return Array.from({ length: count }, (_, i) =>
+      unit === 2 ? u16(base + i * 2) : u32(base + i * 4),
+    );
+  };
+
+  const zeroImageChunks = (
+    entries: Array<{ tag: number; at: number }>,
+    offsetsTag: number,
+    countsTag: number,
+  ): void => {
+    const offsets = entries.find((e) => e.tag === offsetsTag);
+    const counts = entries.find((e) => e.tag === countsTag);
+    if (!offsets || !counts) return;
+    const lengths = valuesAt(counts.at);
+    valuesAt(offsets.at).forEach((from, i) => {
+      const length = lengths[i] ?? 0;
+      zero(from, Math.min(length, tiff.length - from));
+    });
+  };
+
   const walkIfd = (offset: number, isThumbnail: boolean): void => {
     if (offset < 8 || visited.has(offset) || visited.size > 64) return;
     visited.add(offset);
@@ -250,18 +280,8 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     const thumbOffset = entries.find((e) => e.tag === 0x201);
     const thumbLength = entries.find((e) => e.tag === 0x202);
     if (thumbOffset && thumbLength) zero(valueAt(thumbOffset.at), valueAt(thumbLength.at));
-    const stripOffsets = entries.find((e) => e.tag === 0x111);
-    const stripCounts = entries.find((e) => e.tag === 0x117);
-    if (
-      isThumbnail &&
-      stripOffsets &&
-      stripCounts &&
-      u32(stripOffsets.at + 4) === 1 &&
-      u32(stripCounts.at + 4) === 1
-    ) {
-      zero(valueAt(stripOffsets.at), valueAt(stripCounts.at));
-    }
-    const doomed = new Set([0x201, 0x202, 0x2e, 0xc51b]);
+    zeroImageChunks(entries, 0x111, 0x117);
+    zeroImageChunks(entries, 0x144, 0x145);
     const next = u32(offset + 2 + count * 12);
     // Follow the sub-IFD pointers before the table is rewritten.
     for (const e of entries) {
@@ -273,14 +293,15 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
       }
     }
     for (const e of entries) {
-      if (doomed.has(e.tag) && e.tag !== 0x2e && e.tag !== 0xc51b) removed.push('EXIF thumbnail');
+      if (e.tag === 0x201 || e.tag === 0x202) removed.push('EXIF thumbnail');
+      if (IMAGE_DATA_TAGS.has(e.tag)) removed.push('EXIF preview');
       if ((e.tag === 0x2e || e.tag === 0xc51b) && TYPE_SIZE[u16(e.at + 2)] !== undefined) {
         const size = TYPE_SIZE[u16(e.at + 2)]! * u32(e.at + 4);
         if (size > 4) zero(u32(e.at + 8), size);
         removed.push('EXIF preview');
       }
     }
-    const kept = entries.filter((e) => !doomed.has(e.tag));
+    const kept = entries.filter((e) => !DOOMED_TAGS.has(e.tag));
     if (kept.length !== entries.length) {
       const raw = Buffer.from(tiff.subarray(offset + 2, offset + 2 + count * 12));
       const end = offset + 2 + count * 12 + 4;

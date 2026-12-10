@@ -6,6 +6,7 @@ import { deflateSync } from 'node:zlib';
 import { ExifTool } from 'exiftool-vendored';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportEdit, ExportFailure } from '../src/main/export-photo';
+import { hasBase64Image } from '../src/main/jpeg/embedded-images';
 import { iccProfile, parseHeader } from '../src/main/jpeg/parse';
 import { scrubSegments } from '../src/main/jpeg/metadata';
 import { inspectJpegPreviews } from '../src/main/jpeg/previews';
@@ -382,6 +383,17 @@ describe('the source file and the target', () => {
   });
 });
 
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+
 describe('XMP that embeds an image', () => {
   const GDEPTH = `xmlns:GDepth="${GOOGLE_DEPTH_NS}"`;
   let original: Buffer;
@@ -606,9 +618,71 @@ describe('XMP that embeds an image', () => {
     ).toContain('xmp-embedded-image');
   });
 
+  it('flags a JPEG behind a prefix of 1 to 16 bytes or an EXIF header, under a name it does not know', async () => {
+    const exifHeader = Buffer.from('Exif\0\0II*\0\x08\0\0\0', 'latin1');
+    const prefixes = [
+      exifHeader,
+      ...Array.from({ length: 16 }, (_, i) => Buffer.alloc(i + 1, 0x5a)),
+    ];
+    for (const prefix of prefixes) {
+      const value = Buffer.concat([prefix, original]).toString('base64');
+      expect(await inspected(customXmpSegment(vendorBlob(value))), `${prefix.length}`).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags a base64 run that starts out of step with the encoding', async () => {
+    for (const lead of ['x', 'xy', 'xyz', 'xyzw', 'jpeg-', 'image_']) {
+      expect(await inspected(customXmpSegment(vendorBlob(lead + originalBase64))), lead).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags an 8 by 8 JPEG', async () => {
+    const tiny = (await encodeJpeg(syntheticPhoto(8, 8))).toString('base64');
+    expect(tiny.length).toBeGreaterThan(256);
+    expect(await inspected(customXmpSegment(vendorBlob(tiny)))).toContain('xmp-embedded-image');
+  });
+
+  it('flags a run of 256 characters and lets 255 through', async () => {
+    expect(await inspected(customXmpSegment(vendorBlob(originalBase64.slice(0, 255))))).toEqual([]);
+    expect(await inspected(customXmpSegment(vendorBlob(originalBase64.slice(0, 256))))).toContain(
+      'xmp-embedded-image',
+    );
+  });
+
+  it('flags runs wrapped at any line width', async () => {
+    for (const width of [20, 60, 100, 500]) {
+      const wrapped = originalBase64.replace(new RegExp(`.{${width}}`, 'g'), '$&\n');
+      expect(await inspected(customXmpSegment(vendorBlob(wrapped))), `${width}`).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags no seeded random bytes of 1 to 3 KB, and no deflated darktable parameters', () => {
+    const next = seededRandom(0x5eed);
+    const bytes = (length: number): Buffer =>
+      Buffer.from(Array.from({ length }, () => next() & 0xff));
+    let flagged = 0;
+    for (let i = 0; i < 2000; i++) {
+      if (hasBase64Image(bytes(1024 + (next() % 2048)).toString('base64'))) flagged++;
+    }
+    expect(flagged).toBe(0);
+    for (let i = 0; i < 200; i++) {
+      const params = `gz12${deflateSync(bytes(1500)).toString('base64')}`.slice(0, 2000);
+      expect(hasBase64Image(params)).toBe(false);
+    }
+  });
+
   it('lets darktable history parameters and long hex through, byte for byte', async () => {
-    const params = `gz12${deflateSync(randomBytes(1500)).toString('base64')}`.slice(0, 2000);
-    const hex = randomBytes(1000).toString('hex');
+    const next = seededRandom(0xda7a);
+    const noise = (length: number): Buffer =>
+      Buffer.from(Array.from({ length }, () => next() & 0xff));
+    const params = `gz12${deflateSync(noise(1500)).toString('base64')}`.slice(0, 2000);
+    const hex = noise(1000).toString('hex');
     const segment = customXmpSegment({
       namespaces: 'xmlns:darktable="http://darktable.sf.net/"',
       attributes: `darktable:history_end="1" darktable:digest="${hex}"`,

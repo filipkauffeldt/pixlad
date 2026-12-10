@@ -470,19 +470,43 @@ describe('Export all while a single export runs', () => {
     expect(getState().batch).toMatchObject({ finished: true, total: 1, ok: 1, failed: [] });
   });
 
-  it('can be cancelled while it waits for the running export', async () => {
+  it('counts the running export when cancelled while it waits for it', async () => {
+    const first = await addPhoto();
+    draw(0.1);
+    await addPhoto();
+    draw(0.5);
+    actions.select(first.id);
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    actions.cancelExportAll();
+    settle(first.id);
+    await Promise.all([single, all]);
+
+    expect(api.exportPhoto).toHaveBeenCalledOnce();
+    expect(getState().batch).toMatchObject({ finished: true, ok: 1, cancelled: 1, failed: [] });
+  });
+
+  it('leaves the remove question to the single export it waited for', async () => {
+    const extra = api as typeof api & Record<string, ReturnType<typeof vi.fn>>;
+    extra['settings']!.mockResolvedValueOnce({
+      exportTarget: 'suffix',
+      exportChosen: true,
+      checkForUpdates: false,
+      afterExport: 'ask',
+      theme: 'dark',
+    });
+    await actions.loadSettings();
     const only = await addPhoto();
     draw(0.1);
     const single = actions.exportCurrent();
     const all = actions.exportAll();
-    actions.cancelExportAll();
-    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
-    await all;
-    expect(getState().batch).toMatchObject({ finished: true, cancelled: 1, ok: 0 });
-
     settle(only.id);
-    await single;
-    expect(api.exportPhoto).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(getState().removeQuestion).toBeDefined());
+    actions.answerRemove(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(getState().removeQuestion).toBeUndefined();
+    await Promise.all([single, all]);
   });
 
   it('keeps Export on a photo the batch is exporting blocked', async () => {

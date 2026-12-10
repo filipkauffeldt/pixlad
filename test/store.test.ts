@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PhotoInfo } from '../src/shared/ipc';
 import type { Rect } from '../src/shared/types';
 import { actions, currentPhoto, getState, type PhotoState } from '../src/renderer/store';
@@ -377,6 +377,12 @@ describe('Export all while a single export runs', () => {
           });
         }),
     );
+  });
+
+  afterEach(async () => {
+    for (const waiting of Object.values(pending)) waiting.splice(0).forEach((done) => done(saved));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (getState().removeQuestion) actions.answerRemove(false);
   });
 
   const settle = (id: string, outcome: unknown = saved): void => {

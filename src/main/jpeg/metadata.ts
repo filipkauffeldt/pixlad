@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
-import { commentCarriesImage } from './embedded-images';
+import { commentCarriesImage, hasBase64Image } from './embedded-images';
 import type { Segment } from './parse';
 import {
   canBeAttribute,
@@ -101,9 +101,25 @@ function removeProperty(text: string, name: string): string {
     : withoutElements;
 }
 
+const ATTRIBUTE = /\s[\w:.-]+\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const TEXT_ELEMENT = /<([\w:.-]+)(?:\s[^<>]*)?>([^<]*)<\/\1\s*>/g;
+
+/** Remove every attribute and element whose value is a base64 image, whatever it is named. */
+function removeBase64Images(text: string): string {
+  if (!hasBase64Image(text)) return text;
+  return text
+    .replace(ATTRIBUTE, (whole, double?: string, single?: string) =>
+      hasBase64Image(double ?? single ?? '') ? '' : whole,
+    )
+    .replace(TEXT_ELEMENT, (whole, _name: string, content: string) =>
+      hasBase64Image(content) ? '' : whole,
+    );
+}
+
 /**
  * Remove the XMP thumbnail properties and the namespace that declares them, the properties that
- * embed the original picture or its depth map, and the pointer to extended XMP.
+ * embed the original picture or its depth map, any property that holds a base64 image, and the
+ * pointer to extended XMP.
  */
 export function scrubXmp(text: string): { text: string; removed: string[] } {
   const removed: string[] = [];
@@ -114,8 +130,9 @@ export function scrubXmp(text: string): { text: string; removed: string[] } {
     .replace(/\sxmlns:(xmpGImg|xapGImg|xmpTNG|xmpTng)="[^"]*"/g, '');
   if (result !== text) removed.push('XMP thumbnail');
   const withImages = googleImageProperties(result).reduce(removeProperty, result);
-  if (withImages !== result) removed.push('XMP embedded image');
-  result = extendedXmpPointers(withImages).reduce(removeProperty, withImages);
+  const withoutImages = removeBase64Images(withImages);
+  if (withoutImages !== result) removed.push('XMP embedded image');
+  result = extendedXmpPointers(withoutImages).reduce(removeProperty, withoutImages);
   return { text: result, removed };
 }
 

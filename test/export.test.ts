@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportEdit, ExportFailure } from '../src/main/export-photo';
 import { hasBase64Image } from '../src/main/jpeg/embedded-images';
 import { iccProfile, parseHeader } from '../src/main/jpeg/parse';
-import { scrubSegments } from '../src/main/jpeg/metadata';
+import { scrubSegments, scrubXmp } from '../src/main/jpeg/metadata';
 import { inspectJpegPreviews } from '../src/main/jpeg/previews';
 import { rasterizeRectPixels } from '../src/shared/mask';
 import type { MosaicOp } from '../src/shared/types';
@@ -509,23 +509,27 @@ describe('XMP that embeds an image', () => {
     });
   }
 
-  it('removes the properties from XMP inside Photoshop resources', async () => {
-    const xmp = Buffer.from(
-      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:GImage="${GOOGLE_IMAGE_NS}" GImage:Data="${originalBase64}"/></rdf:RDF></x:xmpmeta>`,
-    );
+  const photoshopXmp = (xmp: string): RawSegment => {
+    const body = Buffer.from(xmp);
     const head = Buffer.alloc(12);
     head.write('8BIM', 0, 'latin1');
     head.writeUInt16BE(0x0424, 4);
-    head.writeUInt32BE(xmp.length, 8);
-    const irb = {
+    head.writeUInt32BE(body.length, 8);
+    return {
       marker: 0xed,
       payload: Buffer.concat([
         Buffer.from('Photoshop 3.0\0', 'latin1'),
         head,
-        xmp,
-        Buffer.alloc(xmp.length % 2),
+        body,
+        Buffer.alloc(body.length % 2),
       ]),
     };
+  };
+
+  it('removes the properties from XMP inside Photoshop resources', async () => {
+    const irb = photoshopXmp(
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:GImage="${GOOGLE_IMAGE_NS}" GImage:Data="${originalBase64}"/></rdf:RDF></x:xmpmeta>`,
+    );
     const { source, out } = await scrubbed([irb]);
     expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
     expect(holds(out, originalBase64)).toBe(false);
@@ -674,6 +678,86 @@ describe('XMP that embeds an image', () => {
     for (let i = 0; i < 200; i++) {
       const params = `gz12${deflateSync(bytes(1500)).toString('base64')}`.slice(0, 2000);
       expect(hasBase64Image(params)).toBe(false);
+    }
+  });
+
+  const exported = async (segment: RawSegment): Promise<Buffer> => {
+    const source = withSegments(await encodeJpeg(syntheticPhoto(W, H)), [segment]);
+    const result = await exportEdit({ sourcePath: await write(source), op });
+    return readFile(result.path);
+  };
+
+  const exifPrefixed = (): string =>
+    Buffer.concat([Buffer.from('Exif\0\0II*\0\x08\0\0\0', 'latin1'), original]).toString('base64');
+
+  it('exports a photo whose unknown property holds a prefixed JPEG, without the JPEG', async () => {
+    const value = exifPrefixed();
+    const neighbours = 'vendor:Rating="4"';
+    for (const segment of [
+      customXmpSegment({
+        ...vendorBlob(value),
+        attributes: `${neighbours} vendor:Blob="${value}"`,
+      }),
+      customXmpSegment({
+        ...vendorBlob(value),
+        attributes: neighbours,
+        children: `<vendor:Blob>${value}</vendor:Blob><vendor:Note>kept</vendor:Note>`,
+      }),
+    ]) {
+      const { out, removed } = await scrubbed([segment]);
+      expect(removed).toContain('XMP embedded image');
+      expect(holds(out, value)).toBe(false);
+      expect(out.includes(Buffer.from(neighbours))).toBe(true);
+      expect(inspectJpegPreviews(out)).toEqual([]);
+      expect(holds(await exported(segment), value)).toBe(false);
+    }
+  });
+
+  it('removes a base64 image from any attribute or element, wrapped or misaligned', async () => {
+    const values = [
+      originalBase64.replace(/.{60}/g, '$&\n'),
+      originalBase64.replace(/.{76}/g, '$&&#xA;'),
+      `jpeg-${originalBase64}`,
+      `data:image/jpeg;base64,${originalBase64}`,
+    ];
+    for (const value of values) {
+      for (const segment of [
+        customXmpSegment({ ...vendorBlob(''), attributes: `vendor:Src='${value}'` }),
+        customXmpSegment(vendorBlob(value)),
+      ]) {
+        const { out, removed } = await scrubbed([segment]);
+        expect(removed).toContain('XMP embedded image');
+        expect(holds(out, originalBase64)).toBe(false);
+        expect(inspectJpegPreviews(out)).toEqual([]);
+      }
+    }
+  });
+
+  it('removes a base64 image from XMP inside Photoshop resources', async () => {
+    const value = exifPrefixed();
+    const irb = photoshopXmp(
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:vendor="http://example.com/vendor/" vendor:Blob="${value}"/></rdf:RDF></x:xmpmeta>`,
+    );
+    const { out, removed } = await scrubbed([irb]);
+    expect(removed).toContain('XMP embedded image');
+    expect(holds(out, value)).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('scrubs 64 KB of hostile XMP in well under a second', async () => {
+    const shapes = [
+      ' a="'.repeat(16000),
+      "<a>x</a b='".repeat(5000),
+      '<a>'.repeat(20000),
+      ` a="${'A'.repeat(255)}"`.repeat(250),
+      `<a>${'A'.repeat(60000)}`,
+      ' '.repeat(65000) + 'a="',
+    ];
+    for (const shape of shapes) {
+      const text = `<x:xmpmeta>${shape.slice(0, 64 * 1024)}`;
+      const started = performance.now();
+      scrubXmp(text);
+      expect(performance.now() - started, shape.slice(0, 12)).toBeLessThan(1000);
     }
   });
 

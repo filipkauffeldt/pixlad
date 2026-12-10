@@ -342,6 +342,20 @@ describe('uncompressed image data in EXIF', () => {
   });
 });
 
+describe('the preview check and uncompressed image data in EXIF', () => {
+  for (const placement of rawPreviewPlacements) {
+    for (const type of [3, 4] as const) {
+      it(`flags ${placement.name} stored as ${type === 3 ? 'SHORT' : 'LONG'}`, () => {
+        const { payload } = exifWithRawPreview({ ...placement, chunks: 2, type });
+
+        const findings = inspectJpegPreviews(jpegWithApp1(payload));
+
+        expect(findings.map((f) => f.kind)).toContain('exif-image-data');
+      });
+    }
+  }
+});
+
 describe('the source file and the target', () => {
   it('never changes the source bytes or modification time, and never overwrites an old edit', async () => {
     const jpeg = await encodeJpeg(syntheticPhoto(W, H));

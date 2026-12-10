@@ -380,11 +380,14 @@ describe('the source file and the target', () => {
 });
 
 describe('XMP that embeds an image', () => {
+  const GDEPTH = `xmlns:GDepth="${GOOGLE_DEPTH_NS}"`;
   let original: Buffer;
   let originalBase64: string;
+  let depthBase64: string;
   beforeAll(async () => {
     original = await encodeJpeg(syntheticPhoto(160, 120), { quality: 80 });
     originalBase64 = original.toString('base64');
+    depthBase64 = (await encodeJpeg(syntheticPhoto(80, 60), { quality: 60 })).toString('base64');
   });
 
   async function scrubbed(
@@ -399,6 +402,89 @@ describe('XMP that embeds an image', () => {
     );
     return { source, out, removed: result.removed };
   }
+
+  const holds = (data: Buffer, base64: string): boolean =>
+    data.includes(Buffer.from(base64.slice(100, 300), 'latin1'));
+
+  const forms = {
+    'GImage:Data attribute': {
+      base64: () => originalBase64,
+      namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}"`,
+      attributes: () => `GImage:Data="${originalBase64}"`,
+      children: '',
+    },
+    'GImage:Data element': {
+      base64: () => originalBase64,
+      namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}"`,
+      attributes: () => '',
+      children: () => `<GImage:Data>${originalBase64}</GImage:Data>`,
+    },
+    'GDepth:Data attribute': {
+      base64: () => depthBase64,
+      namespaces: GDEPTH,
+      attributes: () => `GDepth:Data="${depthBase64}" GDepth:Confidence="${depthBase64}"`,
+      children: '',
+    },
+    'GDepth:Data element': {
+      base64: () => depthBase64,
+      namespaces: GDEPTH,
+      attributes: () => '',
+      children: () =>
+        `<GDepth:Data>${depthBase64}</GDepth:Data><GDepth:Confidence>${depthBase64}</GDepth:Confidence>`,
+    },
+  };
+  for (const [name, form] of Object.entries(forms)) {
+    it(`removes ${name} from standard XMP and keeps the rest`, async () => {
+      const segment = customXmpSegment({
+        namespaces: `xmlns:xmp="http://ns.adobe.com/xap/1.0/" ${form.namespaces}`,
+        attributes: `xmp:Rating="4" ${typeof form.attributes === 'function' ? form.attributes() : ''}`,
+        children: `<xmp:Label>Blue</xmp:Label>${typeof form.children === 'function' ? form.children() : ''}`,
+      });
+      const { source, out, removed } = await scrubbed([segment]);
+      expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+      expect(holds(out, form.base64())).toBe(false);
+      expect(out.includes(Buffer.from('xmp:Rating="4"'))).toBe(true);
+      expect(out.includes(Buffer.from('<xmp:Label>Blue</xmp:Label>'))).toBe(true);
+      expect(removed).toContain('XMP embedded image');
+      expect(inspectJpegPreviews(out)).toEqual([]);
+    });
+  }
+
+  it('removes the properties from XMP inside Photoshop resources', async () => {
+    const xmp = Buffer.from(
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:GImage="${GOOGLE_IMAGE_NS}" GImage:Data="${originalBase64}"/></rdf:RDF></x:xmpmeta>`,
+    );
+    const head = Buffer.alloc(12);
+    head.write('8BIM', 0, 'latin1');
+    head.writeUInt16BE(0x0424, 4);
+    head.writeUInt32BE(xmp.length, 8);
+    const irb = {
+      marker: 0xed,
+      payload: Buffer.concat([
+        Buffer.from('Photoshop 3.0\0', 'latin1'),
+        head,
+        xmp,
+        Buffer.alloc(xmp.length % 2),
+      ]),
+    };
+    const { source, out } = await scrubbed([irb]);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('removes the properties under any prefix bound to the Google namespaces', async () => {
+    const segment = customXmpSegment({
+      namespaces: `xmlns:pic="${GOOGLE_IMAGE_NS}" xmlns:dm="${GOOGLE_DEPTH_NS}"`,
+      attributes: `pic:Data="${originalBase64}"`,
+      children: `<dm:Data>${depthBase64}</dm:Data>`,
+    });
+    const { source, out } = await scrubbed([segment]);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(holds(out, depthBase64)).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
 
   it('flags Google image properties that are still there, whatever the prefix', async () => {
     const base = await encodeJpeg(syntheticPhoto(64, 48));

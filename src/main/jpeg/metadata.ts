@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
 import type { Segment } from './parse';
+import { escapeRegExp, googleImageProperties } from './xmp-names';
 
 /**
  * Metadata for the exported file: everything from the source that is not (or does not hold) a
  * thumbnail or preview, copied byte for byte; the rest is removed or blanked.
  *
  * Kept: JFIF without thumbnail, EXIF (IFD1 thumbnail and preview tags removed, embedded JPEG
- * streams zeroed), XMP (thumbnail properties removed), ICC profile chunks (untouched), Photoshop
- * IRB with IPTC (thumbnail resources removed), Adobe marker, comments.
+ * streams zeroed), XMP (thumbnail and embedded-image properties removed), ICC profile chunks
+ * (untouched), Photoshop IRB with IPTC (thumbnail resources removed), Adobe marker, comments.
  * Dropped: MPF and every other APPn segment, and anything after EOI, because none of that can be
  * shown to be free of a preview of the unretouched picture.
  */
@@ -52,12 +53,12 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
         const head = XMP_STD.length + 1;
         const text = latin1(payload, head);
         const scrubbed = scrubXmp(text);
-        if (scrubbed !== text) removed.push('XMP thumbnail');
+        removed.push(...scrubbed.removed);
         kept.push({
           marker,
           payload: Buffer.concat([
             Buffer.from(payload.subarray(0, head)),
-            Buffer.from(scrubbed, 'latin1'),
+            Buffer.from(scrubbed.text, 'latin1'),
           ]),
         });
       } else if (startsWith(payload, XMP_EXT)) {
@@ -87,13 +88,28 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
 const XMP_STD = 'http://ns.adobe.com/xap/1.0/';
 const XMP_EXT = 'http://ns.adobe.com/xmp/extension/';
 
-/** Remove XMP thumbnail properties and the namespace that declares them. */
-export function scrubXmp(text: string): string {
+function removeProperty(text: string, name: string): string {
+  const escaped = escapeRegExp(name);
   return text
+    .replace(new RegExp(`<${escaped}(?:\\s[^>]*?)?(?:/>|>[\\s\\S]*?</${escaped}\\s*>)`, 'gi'), '')
+    .replace(new RegExp(`\\s${escaped}\\s*=\\s*(?:"[^"]*"|'[^']*')`, 'gi'), '');
+}
+
+/**
+ * Remove the XMP thumbnail properties and the namespace that declares them, the properties that
+ * embed the original picture or its depth map.
+ */
+export function scrubXmp(text: string): { text: string; removed: string[] } {
+  const removed: string[] = [];
+  const result = text
     .replace(/<(\w+):Thumbnails\b[^>]*>[\s\S]*?<\/\1:Thumbnails>/gi, '')
     .replace(/<(xmpGImg|xapGImg|xmpTNG|xmpTng):(\w+)\b[^>]*>[\s\S]*?<\/\1:\2>/g, '')
     .replace(/\s(xmpGImg|xapGImg|xmpTNG|xmpTng):\w+="[^"]*"/g, '')
     .replace(/\sxmlns:(xmpGImg|xapGImg|xmpTNG|xmpTng)="[^"]*"/g, '');
+  if (result !== text) removed.push('XMP thumbnail');
+  const withImages = googleImageProperties(result).reduce(removeProperty, result);
+  if (withImages !== result) removed.push('XMP embedded image');
+  return { text: withImages, removed };
 }
 
 /** Photoshop image resources: drop the thumbnails, scrub embedded XMP, keep IPTC verbatim. */
@@ -119,9 +135,11 @@ function scrubIrb(payload: Uint8Array): { payload: Uint8Array; removed: string[]
     if (id === 0x0409 || id === 0x040c) {
       removed.push('Photoshop thumbnail');
     } else if (id === 0x0424) {
-      const scrubbed = Buffer.from(scrubXmp(latin1(data)), 'latin1');
-      if (scrubbed.length !== data.length) removed.push('XMP thumbnail');
-      out.push(resource(id, payload.subarray(at + 6, sizeAt), scrubbed));
+      const scrubbed = scrubXmp(latin1(data));
+      removed.push(...scrubbed.removed);
+      out.push(
+        resource(id, payload.subarray(at + 6, sizeAt), Buffer.from(scrubbed.text, 'latin1')),
+      );
     } else {
       out.push(Buffer.from(payload.subarray(at, Math.min(end, payload.length))));
     }

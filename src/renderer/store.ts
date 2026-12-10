@@ -10,6 +10,7 @@ import {
   newAreaId,
   opFromAreas,
   withDetectedFaces,
+  withoutBurnedAreas,
   withoutFacesInside,
   type FaceData,
   type FaceShape,
@@ -681,7 +682,7 @@ export const actions = {
       // The file now holds these areas and they cannot be taken out again, so they stop being
       // edits. Only what was drawn while the export ran is still to be exported.
       updatePhoto(id, (p) => {
-        const areas = p.areas.filter((area) => !exportedIds.has(area.id));
+        const areas = withoutBurnedAreas(p.areas, exportedIds);
         const nextRev = p.rev + 1;
         const next = {
           ...p,

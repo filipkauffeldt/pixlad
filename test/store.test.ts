@@ -231,6 +231,28 @@ describe('replacing the original', () => {
     expect(isUnexported(photo())).toBe(true);
   });
 
+  it('takes out a subtract area with the areas it carved', async () => {
+    await addPhoto();
+    draw(0.1);
+    actions.addShape(rect(0.12), 'subtract');
+    api.exportPhoto.mockResolvedValueOnce(replaced);
+    await actions.exportPhoto(photo().info.id);
+    expect(photo().areas).toEqual([]);
+  });
+
+  it('keeps a subtract area that still has a switched-off area to carve', async () => {
+    await addPhoto();
+    draw(0.1);
+    draw(0.3);
+    actions.addShape(rect(0.32), 'subtract');
+    actions.toggleArea(1);
+    api.exportPhoto.mockResolvedValueOnce(replaced);
+    await actions.exportPhoto(photo().info.id);
+    expect(photo().areas.map((a) => a.mode)).toEqual(['add', 'subtract']);
+    expect(xs()).toEqual([0.3, 0.32]);
+    expect(isUnexported(photo())).toBe(false);
+  });
+
   it('takes out an exported area whose face shape changed while it ran', async () => {
     await addPhoto();
     api.detect.mockResolvedValueOnce([face(0.2)]);

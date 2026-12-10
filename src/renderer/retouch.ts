@@ -264,6 +264,24 @@ export function withDetectedFaces(
   ];
 }
 
+/**
+ * The areas left once those in `burned` are in the file. A subtract only carves the adds before
+ * it, so one stays while an add that is not in the file comes earlier.
+ */
+export function withoutBurnedAreas(
+  areas: readonly RetouchArea[],
+  burned: ReadonlySet<number>,
+): RetouchArea[] {
+  let addRemains = false;
+  return areas.filter((area) => {
+    if (!burned.has(area.id)) {
+      addRemains ||= area.mode === 'add';
+      return true;
+    }
+    return area.mode === 'subtract' && addRemains;
+  });
+}
+
 /** The areas without the detected faces whose centre lies inside `region`. Drawn areas stay. */
 export function withoutFacesInside(areas: readonly RetouchArea[], region: Shape): RetouchArea[] {
   const outline = (region.type === 'rect' ? rectToPolygon(region) : region).points;

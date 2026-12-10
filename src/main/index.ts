@@ -40,6 +40,7 @@ import { chooseEditPath, type WrittenEdit } from './edit-path';
 import { Limiter, WorkerClient } from './pool';
 import { parseNotices } from './notices';
 import { Session } from './session';
+import { ThumbCache } from './thumb-cache';
 import { onScreen } from './window-state';
 import { readSettings, writeSettings } from './settings';
 import { createUpdateService } from './updates';
@@ -101,9 +102,8 @@ let photoWorker: WorkerClient;
 let exportWorker: WorkerClient;
 let thumbWorker: WorkerClient;
 const thumbLimiter = new Limiter(1);
-const thumbCache = new Map<string, Buffer>(); // small PNGs, bounded, in memory only
+const thumbCache = new ThumbCache(400); // small PNGs, bounded, in memory only
 const settingsFile = (): string => join(app.getPath('userData'), 'settings.json');
-const THUMB_CACHE_MAX = 400;
 
 let settingsWrites: Promise<unknown> = Promise.resolve();
 
@@ -262,7 +262,7 @@ function registerIpc(): void {
   ipcMain.handle('session:remove', (_e, id: string) => {
     session.remove(id);
     exportedFiles.delete(id);
-    thumbCache.delete(id);
+    thumbCache.invalidate(id);
     if (openId === id) openId = undefined;
   });
   ipcMain.handle('photo:open', async (_e, id: string) => {
@@ -310,7 +310,7 @@ function registerIpc(): void {
       const overwrote = target === 'overwrite';
       if (overwrote) {
         // The decoded pixels and the thumbnail are of the file that was just replaced.
-        thumbCache.delete(id);
+        thumbCache.invalidate(id);
         if (openId === id) openId = undefined;
       } else {
         written.set(photo.path, result.written);
@@ -435,15 +435,13 @@ function registerProtocol(): void {
     }
     if (url.hostname === 'thumb') {
       try {
-        let png = thumbCache.get(id);
-        if (!png) {
-          png = await thumbLimiter.run(() =>
-            thumbWorker.run<Buffer>({ type: 'thumb', path: photo.path }),
-          );
-          png = Buffer.from(png);
-          thumbCache.set(id, png);
-          if (thumbCache.size > THUMB_CACHE_MAX) thumbCache.delete(thumbCache.keys().next().value!);
-        }
+        const png = await thumbCache.load(id, async () =>
+          Buffer.from(
+            await thumbLimiter.run(() =>
+              thumbWorker.run<Buffer>({ type: 'thumb', path: photo.path }),
+            ),
+          ),
+        );
         return new Response(new Uint8Array(png), {
           headers: { ...headers, 'Content-Type': 'image/png' },
         });

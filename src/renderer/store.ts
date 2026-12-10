@@ -7,6 +7,7 @@ import type { ReleaseNote } from '../shared/update';
 import { opHasAddedArea, type Point, type Rect, type Shape } from '../shared/types';
 import {
   facesInLasso,
+  newAreaId,
   opFromAreas,
   withDetectedFaces,
   withoutFacesInside,
@@ -497,7 +498,13 @@ export const actions = {
     if (!id) return;
     editAreas(id, (areas) => [
       ...areas,
-      { kind: shape.type === 'rect' ? 'rect' : 'lasso', mode, enabled: true, shape },
+      {
+        id: newAreaId(),
+        kind: shape.type === 'rect' ? 'rect' : 'lasso',
+        mode,
+        enabled: true,
+        shape,
+      },
     ]);
   },
 
@@ -667,14 +674,14 @@ export const actions = {
     if (!photo || !hasMosaic(photo)) return false;
     const rev = photo.rev;
     const op = opOf(photo);
-    const exportedAreas = photo.areas.filter((area) => area.enabled);
+    const exportedIds = new Set(photo.areas.filter((area) => area.enabled).map((area) => area.id));
     updatePhoto(id, (p) => ({ ...p, status: 'exporting', message: 'Exporting…' }));
     const result = await window.api.exportPhoto(id, op);
     if (result.ok && result.overwrote) {
       // The file now holds these areas and they cannot be taken out again, so they stop being
       // edits. Only what was drawn while the export ran is still to be exported.
       updatePhoto(id, (p) => {
-        const areas = p.areas.filter((area) => !exportedAreas.includes(area));
+        const areas = p.areas.filter((area) => !exportedIds.has(area.id));
         const nextRev = p.rev + 1;
         const next = {
           ...p,

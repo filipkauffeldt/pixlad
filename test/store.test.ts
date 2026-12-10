@@ -193,6 +193,55 @@ describe('replacing the original', () => {
     expect(xs()).toEqual([0.5]);
     expect(isUnexported(photo())).toBe(true);
   });
+
+  it('takes out an exported area that was switched off and on again while it ran', async () => {
+    await addPhoto();
+    draw(0.1);
+    const running = exportInFlight();
+    actions.toggleArea(0);
+    actions.toggleArea(0);
+    running.finish();
+    await running.done;
+    expect(photo().areas).toEqual([]);
+    expect(isUnexported(photo())).toBe(false);
+  });
+
+  it('takes out an exported area that was switched off while it ran', async () => {
+    await addPhoto();
+    draw(0.1);
+    const running = exportInFlight();
+    actions.toggleArea(0);
+    running.finish();
+    await running.done;
+    expect(photo().areas).toEqual([]);
+    expect(isUnexported(photo())).toBe(false);
+  });
+
+  it('keeps an area that was off at the start and switched on while it ran', async () => {
+    await addPhoto();
+    draw(0.1);
+    draw(0.3);
+    actions.toggleArea(0);
+    const running = exportInFlight();
+    actions.toggleArea(0);
+    running.finish();
+    await running.done;
+    expect(xs()).toEqual([0.1]);
+    expect(photo().areas[0]!.enabled).toBe(true);
+    expect(isUnexported(photo())).toBe(true);
+  });
+
+  it('takes out an exported area whose face shape changed while it ran', async () => {
+    await addPhoto();
+    api.detect.mockResolvedValueOnce([face(0.2)]);
+    await actions.findAllFaces();
+    const running = exportInFlight();
+    actions.setFaceShape('oval');
+    running.finish();
+    await running.done;
+    expect(photo().areas).toEqual([]);
+    expect(isUnexported(photo())).toBe(false);
+  });
 });
 
 const face = (x: number, score = 0.9) => ({

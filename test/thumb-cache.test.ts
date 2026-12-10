@@ -65,4 +65,33 @@ describe('the thumbnail cache', () => {
     await render;
     expect(await cache.load('a', async () => png('other'))).toEqual(png('kept'));
   });
+
+  it('does not serve a render that ended while a newer one runs', async () => {
+    const cache = new ThumbCache(10);
+    const older = deferred();
+    const newer = deferred();
+    const stale = cache.load('a', () => older.promise);
+    cache.invalidate('a');
+    const fresh = cache.load('a', () => newer.promise);
+    older.resolve(png('old file'));
+    await stale;
+    const meanwhile = vi.fn(async () => png('new file'));
+    expect(await cache.load('a', meanwhile)).toEqual(png('new file'));
+    expect(meanwhile).toHaveBeenCalledOnce();
+    newer.resolve(png('new file'));
+    await fresh;
+  });
+
+  it('renders again after a render failed', async () => {
+    const cache = new ThumbCache(10);
+    await expect(
+      cache.load('a', async () => {
+        throw new Error('worker failed');
+      }),
+    ).rejects.toThrow('worker failed');
+    const render = vi.fn(async () => png('ok'));
+    expect(await cache.load('a', render)).toEqual(png('ok'));
+    expect(await cache.load('a', render)).toEqual(png('ok'));
+    expect(render).toHaveBeenCalledTimes(1);
+  });
 });

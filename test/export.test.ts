@@ -861,6 +861,32 @@ describe('JPEG comments that carry an image', () => {
     }
   });
 
+  it('flags raw GIF, WebP, TIFF and HEIC in a comment, and drops them', () => {
+    const riff = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 ')]);
+    const heic = Buffer.concat([Buffer.alloc(4, 0x1c), Buffer.from('ftypheic')]);
+    for (const image of [
+      Buffer.from('GIF89a'),
+      riff,
+      Buffer.from('II*\0'),
+      Buffer.from('MM\0*'),
+      heic,
+    ]) {
+      const carrier = comment(
+        Buffer.concat([Buffer.from('shot on a phone '), image, randomBytes(100)]),
+      );
+      expect(kinds(carrier), image.toString('latin1')).toContain('comment-embedded-image');
+      expect(keptComments(carrier)).toEqual([]);
+    }
+  });
+
+  it('keeps a UTF-8 comment whose characters only resemble a signature', () => {
+    for (const text of ['PNG logo: É', 'ÉPNG', 'Café GIF8 and RIFF and II* and MM']) {
+      const utf8 = comment(Buffer.from(text, 'utf8'));
+      expect(kinds(utf8), text).toEqual([]);
+      expect(keptComments(utf8)).toEqual([utf8.payload]);
+    }
+  });
+
   it('keeps an ordinary comment byte for byte', () => {
     const ordinary = comment(Buffer.from('Holiday 2024, edited in pixlad. '.repeat(40)));
     expect(kinds(ordinary)).toEqual([]);

@@ -47,5 +47,5 @@ export function commentCarriesImage(payload: Uint8Array): boolean {
   const text = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString(
     'latin1',
   );
-  return text.includes('\xff\xd8\xff') || text.includes('\x89PNG') || hasBase64Image(text);
+  return containsImageSignature(text) || hasBase64Image(text);
 }

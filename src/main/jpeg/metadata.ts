@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
 import type { Segment } from './parse';
-import { escapeRegExp, extendedXmpPointers, googleImageProperties } from './xmp-names';
+import {
+  canBeAttribute,
+  escapeRegExp,
+  extendedXmpPointers,
+  googleImageProperties,
+} from './xmp-names';
 
 /**
  * Metadata for the exported file: everything from the source that is not (or does not hold) a
@@ -83,9 +88,13 @@ const XMP_EXT = 'http://ns.adobe.com/xmp/extension/';
 
 function removeProperty(text: string, name: string): string {
   const escaped = escapeRegExp(name);
-  return text
-    .replace(new RegExp(`<${escaped}(?:\\s[^>]*?)?(?:/>|>[\\s\\S]*?</${escaped}\\s*>)`, 'gi'), '')
-    .replace(new RegExp(`\\s${escaped}\\s*=\\s*(?:"[^"]*"|'[^']*')`, 'gi'), '');
+  const withoutElements = text.replace(
+    new RegExp(`<${escaped}(?:\\s[^>]*?)?(?:/>|>[\\s\\S]*?</${escaped}\\s*>)`, 'gi'),
+    '',
+  );
+  return canBeAttribute(name)
+    ? withoutElements.replace(new RegExp(`\\s${escaped}\\s*=\\s*(?:"[^"]*"|'[^']*')`, 'gi'), '')
+    : withoutElements;
 }
 
 /**

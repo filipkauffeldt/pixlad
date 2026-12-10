@@ -620,6 +620,25 @@ describe('XMP that embeds an image', () => {
     expect(inspectJpegPreviews(out)).toEqual([]);
   });
 
+  it('removes the properties when a Google namespace is the default namespace', async () => {
+    const segment = customXmpSegment({
+      namespaces: `xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns="${GOOGLE_IMAGE_NS}"`,
+      attributes: 'xmp:Rating="4"',
+      children: `<Mime>image/jpeg</Mime><Data>${originalBase64}</Data>`,
+    });
+    const depth = customXmpSegment({
+      namespaces: `xmlns="${GOOGLE_DEPTH_NS}"`,
+      children: `<Data>${depthBase64}</Data><Confidence>${depthBase64}</Confidence>`,
+    });
+    const { source, out } = await scrubbed([segment, depth]);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(holds(out, depthBase64)).toBe(false);
+    expect(out.includes(Buffer.from('<Mime>image/jpeg</Mime>'))).toBe(true);
+    expect(out.includes(Buffer.from('xmp:Rating="4"'))).toBe(true);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
   it('does not flag ordinary XMP, long text or base64 that is not an image', async () => {
     const prose = 'A long caption with many ordinary words in it. '.repeat(60);
     const digest = randomBytes(600).toString('base64');

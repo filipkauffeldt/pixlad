@@ -8,18 +8,26 @@ export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|
 
 const withTrailingSlash = (uri: string): string => (uri.endsWith('/') ? uri : `${uri}/`);
 
-/** The conventional prefix plus every prefix the document binds to the namespace. */
+/**
+ * The conventional prefix plus every prefix the document binds to the namespace. The default
+ * namespace is the empty prefix.
+ */
 function prefixesBoundTo(text: string, namespace: string, conventional: string): string[] {
   const prefixes = new Set([conventional]);
-  for (const binding of text.matchAll(/xmlns:([^\s=:<>"'/]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+  for (const binding of text.matchAll(
+    /xmlns(?::([^\s=:<>"'/]+))?\s*=\s*(?:"([^"]*)"|'([^']*)')/g,
+  )) {
     const uri = binding[2] ?? binding[3] ?? '';
-    if (withTrailingSlash(uri.trim()) === namespace) prefixes.add(binding[1]!);
+    if (withTrailingSlash(uri.trim()) === namespace) prefixes.add(binding[1] ?? '');
   }
   return [...prefixes];
 }
 
 const qualified = (prefixes: string[], ...local: string[]): string[] =>
-  prefixes.flatMap((prefix) => local.map((name) => `${prefix}:${name}`));
+  prefixes.flatMap((prefix) => local.map((name) => (prefix ? `${prefix}:${name}` : name)));
+
+/** The default namespace does not apply to attributes, so an unprefixed name is an element. */
+export const canBeAttribute = (name: string): boolean => name.includes(':');
 
 /** Properties in which Google Camera stores the original picture and its depth map. */
 export function googleImageProperties(text: string): string[] {

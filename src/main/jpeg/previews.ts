@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Filip Kauffeldt
 import { readFile } from 'node:fs/promises';
 import { hasBase64Image } from './embedded-images';
-import { escapeRegExp, googleImageProperties } from './xmp-names';
+import { canBeAttribute, escapeRegExp, googleImageProperties } from './xmp-names';
 
 // Ported from editing-experiment packages/export (GPL-3.0-or-later). It is an allowlist: only
 // JFIF without a thumbnail, ICC, clean EXIF, clean XMP, clean Photoshop IRB and the Adobe marker
@@ -578,7 +578,8 @@ function inspectXmp(body: Uint8Array, findings: PreviewFinding[]): void {
       findings.push({ kind: 'xmp-thumbnail', detail: 'Thumbnails property' });
     }
     for (const property of googleImageProperties(text)) {
-      if (new RegExp(`[<\\s]${escapeRegExp(property)}(?=[\\s=/>])`, 'i').test(text)) {
+      const opening = canBeAttribute(property) ? '[<\\s]' : '<';
+      if (new RegExp(`${opening}${escapeRegExp(property)}(?=[\\s=/>])`, 'i').test(text)) {
         findings.push({ kind: 'xmp-embedded-image', detail: property });
       }
     }

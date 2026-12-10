@@ -1,6 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { ExifTool } from 'exiftool-vendored';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportEdit, ExportFailure } from '../src/main/export-photo';
@@ -546,31 +548,91 @@ describe('XMP that embeds an image', () => {
     }
   });
 
-  it('flags a long base64 run under a name it does not know, also wrapped in lines', async () => {
-    const base = await encodeJpeg(syntheticPhoto(64, 48));
+  const vendorBlob = (value: string): Parameters<typeof customXmpSegment>[0] => ({
+    namespaces: 'xmlns:vendor="http://example.com/vendor/"',
+    children: `<vendor:Blob>${value}</vendor:Blob>`,
+  });
+
+  const inspected = async (segment: RawSegment): Promise<string[]> =>
+    inspectJpegPreviews(withSegments(await encodeJpeg(syntheticPhoto(64, 48)), [segment])).map(
+      (f) => f.kind,
+    );
+
+  const signed = (signature: Buffer, length = 600): string =>
+    Buffer.concat([signature, randomBytes(length)]).toString('base64');
+
+  it('flags a JPEG run under a name it does not know, wrapped in lines or not', async () => {
+    const urlSafe = originalBase64.replace(/\+/g, '-').replace(/\//g, '_');
     const wrapped = originalBase64.replace(/.{76}/g, '$&&#xA;');
-    for (const value of [originalBase64, wrapped, originalBase64.replace(/.{64}/g, '$&\r\n')]) {
-      const jpeg = withSegments(base, [
-        customXmpSegment({
-          namespaces: 'xmlns:vendor="http://example.com/vendor/"',
-          children: `<vendor:Blob>${value}</vendor:Blob>`,
-        }),
-      ]);
-      expect(inspectJpegPreviews(jpeg).map((f) => f.kind)).toContain('xmp-embedded-image');
+    for (const value of [
+      originalBase64,
+      urlSafe,
+      wrapped,
+      originalBase64.replace(/.{64}/g, '$&\r\n'),
+      originalBase64.replace(/.{64}/g, '$&\n    '),
+    ]) {
+      expect(await inspected(customXmpSegment(vendorBlob(value)))).toContain('xmp-embedded-image');
     }
   });
 
-  it('does not flag ordinary XMP, long text or short base64 values', async () => {
-    const base = await encodeJpeg(syntheticPhoto(64, 48));
+  it('flags PNG, GIF, WebP, HEIC and TIFF runs under a name it does not know', async () => {
+    const riff = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 ')]);
+    const heic = Buffer.concat([Buffer.alloc(4, 0x1c), Buffer.from('ftypheic')]);
+    for (const signature of [
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('GIF89a'),
+      riff,
+      heic,
+      Buffer.from('II*\0'),
+      Buffer.from('MM\0*'),
+    ]) {
+      const value = signed(signature);
+      expect(await inspected(customXmpSegment(vendorBlob(value))), value.slice(0, 16)).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags an image data URI, as an attribute and as an element', async () => {
+    const uri = `data:image/jpeg;base64,${originalBase64}`;
+    const namespaces = 'xmlns:vendor="http://example.com/vendor/"';
+    expect(
+      await inspected(customXmpSegment({ namespaces, attributes: `vendor:Src="${uri}"` })),
+    ).toContain('xmp-embedded-image');
+    expect(
+      await inspected(
+        customXmpSegment({ namespaces, children: `<vendor:Src>${uri}</vendor:Src>` }),
+      ),
+    ).toContain('xmp-embedded-image');
+  });
+
+  it('lets darktable history parameters and long hex through, byte for byte', async () => {
+    const params = `gz12${deflateSync(randomBytes(1500)).toString('base64')}`.slice(0, 2000);
+    const hex = randomBytes(1000).toString('hex');
+    const segment = customXmpSegment({
+      namespaces: 'xmlns:darktable="http://darktable.sf.net/"',
+      attributes: `darktable:history_end="1" darktable:digest="${hex}"`,
+      children: `<darktable:history><rdf:Seq><rdf:li darktable:operation="exposure" darktable:params="${params}" darktable:blendop_params="${params}"/></rdf:Seq></darktable:history>`,
+    });
+    const { source, out } = await scrubbed([segment]);
+    expect(inspectJpegPreviews(source)).toEqual([]);
+    expect(out.includes(segment.payload)).toBe(true);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('does not flag ordinary XMP, long text or base64 that is not an image', async () => {
     const prose = 'A long caption with many ordinary words in it. '.repeat(60);
-    const jpeg = withSegments(base, [
-      customXmpSegment({
-        namespaces: 'xmlns:vendor="http://example.com/vendor/"',
-        attributes: `vendor:Digest="${originalBase64.slice(0, 600)}"`,
-        children: `<vendor:Caption>${prose}</vendor:Caption><vendor:Padding>${' '.repeat(2048)}</vendor:Padding>`,
-      }),
-    ]);
-    expect(inspectJpegPreviews(jpeg)).toEqual([]);
+    const digest = randomBytes(600).toString('base64');
+    const shortImage = originalBase64.slice(0, 200);
+    expect(
+      await inspected(
+        customXmpSegment({
+          namespaces: 'xmlns:vendor="http://example.com/vendor/"',
+          attributes: `vendor:Digest="${digest}" vendor:Thumb="${shortImage}"`,
+          children: `<vendor:Caption>${prose}</vendor:Caption><vendor:Padding>${' '.repeat(2048)}</vendor:Padding>`,
+        }),
+      ),
+    ).toEqual([]);
   });
 
   it('passes ordinary XMP through the scrubber untouched', async () => {

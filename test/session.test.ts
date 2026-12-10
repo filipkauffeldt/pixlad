@@ -75,6 +75,51 @@ describe('adding files to a session', () => {
     expect(result.refused[0]!.reason).toContain('subfolders');
   });
 
+  it('counts a file dropped together with its folder once', async () => {
+    const folder = join(dir, 'pair');
+    await mkdir(folder);
+    await writeFile(join(folder, 'a.jpg'), await encodeJpeg(syntheticPhoto(32, 24)));
+    await writeFile(join(folder, 'b.jpg'), await encodeJpeg(syntheticPhoto(32, 24)));
+    const session = new Session();
+    const result = await session.add([join(folder, 'b.jpg'), folder]);
+    expect(result.photos.map((p) => p.name)).toEqual(['b.jpg', 'a.jpg']);
+    expect(result.duplicates).toBe(1);
+    expect(session.sourcePaths().size).toBe(2);
+  });
+
+  it('adds a file once when two adds overlap', async () => {
+    const path = join(dir, 'overlap.jpg');
+    await writeFile(path, await encodeJpeg(syntheticPhoto(32, 24)));
+    const session = new Session();
+    const [first, second] = await Promise.all([session.add([path]), session.add([path])]);
+    expect(first.photos.length + second.photos.length).toBe(1);
+    expect(first.duplicates + second.duplicates).toBe(1);
+  });
+
+  it('accepts a file again after removing its only copy', async () => {
+    const path = join(dir, 'removed.jpg');
+    await writeFile(path, await encodeJpeg(syntheticPhoto(32, 24)));
+    const session = new Session();
+    const { photos } = await session.add([path, path]);
+    expect(photos).toHaveLength(1);
+    session.remove(photos[0]!.id);
+    const again = await session.add([path]);
+    expect(again.photos).toHaveLength(1);
+    expect(again.duplicates).toBe(0);
+  });
+
+  it('does not count a file whose read failed as a duplicate of a later add', async () => {
+    const path = join(dir, 'late.jpg');
+    await writeFile(path, await png());
+    const session = new Session();
+    const failed = await session.add([path]);
+    expect(failed.refused).toHaveLength(1);
+    await writeFile(path, await encodeJpeg(syntheticPhoto(32, 24)));
+    const retry = await session.add([path]);
+    expect(retry.photos.map((p) => p.name)).toEqual(['late.jpg']);
+    expect(retry.duplicates).toBe(0);
+  });
+
   it('handles hundreds of files', async () => {
     const folder = join(dir, 'many');
     await mkdir(folder);

@@ -456,6 +456,45 @@ describe('image data the scrubber cannot account for', () => {
   });
 });
 
+describe('an IFD1 the scrubber cannot walk', () => {
+  const orientation: RawIfdEntry = { tag: 0x112, type: 3, count: 1, value: 1 };
+  const strips = [offsetsEntry(0x111), countsEntry(0x117)];
+  const IFD1_COUNT_AT = 6 + 8 + (2 + 12 + 4);
+
+  const withIfd1Count = (count: number): Uint8Array => {
+    const { payload } = exifFromIfds([[orientation], strips], imageData);
+    const patched = Buffer.from(payload);
+    patched.writeUInt16LE(count, IFD1_COUNT_AT);
+    return patched;
+  };
+
+  it('is flagged when its entry count is above the limit', () => {
+    expectNoUnflaggedChunk(withIfd1Count(513));
+  });
+
+  it('is flagged when its table runs past the end of the block', () => {
+    expectNoUnflaggedChunk(withIfd1Count(400));
+  });
+
+  it('is flagged when the IFD chain is longer than the scrubber follows', () => {
+    const filler = Array.from({ length: 66 }, () => [orientation]);
+    expectNoUnflaggedChunk(exifFromIfds([...filler, strips], imageData).payload);
+  });
+
+  it('is flagged when its strip offsets have no byte counts', () => {
+    expectNoUnflaggedChunk(exifFromIfds([[orientation], [offsetsEntry(0x111)]], imageData).payload);
+  });
+
+  it('is still unlinked when it can be walked', () => {
+    const { payload } = exifFromIfds([[orientation], strips], imageData);
+
+    const scrubbed = scrubExif(payload);
+
+    expect(scrubbed.removed).toContain('EXIF thumbnail');
+    expect(inspectJpegPreviews(jpegWithApp1(scrubbed.payload))).toEqual([]);
+  });
+});
+
 describe('the preview check and uncompressed image data in EXIF', () => {
   for (const placement of rawPreviewPlacements) {
     for (const type of [3, 4] as const) {

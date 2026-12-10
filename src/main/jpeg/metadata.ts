@@ -216,6 +216,10 @@ const TYPE_SIZE: Record<number, number> = {
  * Take the thumbnail and preview out of an EXIF block: IFD1 is unlinked and blanked together with
  * its image data, preview tags are deleted from every IFD, and any JPEG stream still inside the
  * block (maker notes) is zeroed in place so nothing else changes offsets.
+ *
+ * Whatever cannot be zeroed with certainty stays visible to `inspectJpegPreviews`: strip and tile
+ * tags whose chunks cannot be located, and an IFD1 that cannot be walked to the end, keep their
+ * tags and their link so the export is refused.
  */
 export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: string[] } {
   const out = Uint8Array.from(payload);
@@ -272,11 +276,11 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     from.forEach((start, i) => zero(start, Math.min(lengths[i]!, tiff.length - start)));
   };
 
-  const walkIfd = (offset: number, isThumbnail: boolean): void => {
-    if (offset < 8 || visited.has(offset) || visited.size > 64) return;
+  const walkIfd = (offset: number, isThumbnail: boolean): boolean => {
+    if (offset < 8 || visited.has(offset) || visited.size > 64) return false;
     visited.add(offset);
     const count = u16(offset);
-    if (count > 512 || offset + 2 + count * 12 + 4 > tiff.length) return;
+    if (count > 512 || offset + 2 + count * 12 + 4 > tiff.length) return false;
     const entries: Array<{ tag: number; at: number }> = [];
     for (let i = 0; i < count; i++)
       entries.push({ tag: u16(offset + 2 + i * 12), at: offset + 2 + i * 12 });
@@ -319,21 +323,21 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
       set32(offset + 2 + kept.length * 12, next);
     }
     const nextAt = offset + 2 + kept.length * 12;
+    let complete = true;
     if (next !== 0) {
+      const stuckBefore = stuck.size;
+      const walked = walkIfd(next, true);
       if (isThumbnail || offset === u32(4)) {
-        // IFD1 (the thumbnail IFD): walk it to find its image data, blank it, unlink it.
-        const before = visited.size;
-        walkIfd(next, true);
-        void before;
-        const c1 = u16(next);
-        if (c1 <= 512 && next + 2 + c1 * 12 + 4 <= tiff.length)
-          tiff.fill(0, next, next + 2 + c1 * 12 + 4);
-        set32(nextAt, 0);
-        removed.push('EXIF thumbnail');
-      } else {
-        walkIfd(next, true);
+        if (walked && stuck.size === stuckBefore) {
+          tiff.fill(0, next, next + 2 + u16(next) * 12 + 4);
+          set32(nextAt, 0);
+          removed.push('EXIF thumbnail');
+        } else {
+          complete = false;
+        }
       }
     }
+    return complete;
   };
   walkIfd(u32(4), false);
 

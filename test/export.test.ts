@@ -434,6 +434,36 @@ describe('image data the scrubber cannot account for', () => {
     );
   });
 
+  it('is flagged when a strip byte count is zero but its offset is inside the block', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, { count: 1, value: 0, inData: false }),
+      ),
+    );
+  });
+
+  it('is flagged when a tile byte count is zero but its offset is inside the block', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x144, { ...firstChunk }),
+        countsEntry(0x145, { count: 1, value: 0, inData: false }),
+      ),
+    );
+  });
+
+  it('is removed when a strip byte count is zero and its offset is outside the block', () => {
+    const payload = ifd0(
+      offsetsEntry(0x111, { count: 1, value: 0x10000, inData: false }),
+      countsEntry(0x117, { count: 1, value: 0, inData: false }),
+    );
+
+    const scrubbed = scrubExif(payload);
+
+    expect(scrubbed.removed).toContain('EXIF preview');
+    expect(inspectJpegPreviews(jpegWithApp1(scrubbed.payload))).toEqual([]);
+  });
+
   it('is zeroed when strips and tiles share an IFD', () => {
     expectNoUnflaggedChunk(
       ifd0(

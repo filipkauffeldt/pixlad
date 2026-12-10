@@ -269,11 +269,16 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     if (offsets.length === 0 && counts.length === 0) return;
     const from = offsets.length === 1 ? valuesAt(offsets[0]!.at) : undefined;
     const lengths = counts.length === 1 ? valuesAt(counts[0]!.at) : undefined;
-    if (!from || !lengths || lengths.length < from.length) {
+    const provable =
+      from &&
+      lengths &&
+      lengths.length >= from.length &&
+      !from.some((start, i) => lengths[i] === 0 && start >= 8 && start < tiff.length);
+    if (provable) {
+      from.forEach((start, i) => zero(start, Math.min(lengths[i]!, tiff.length - start)));
+    } else {
       for (const e of [...offsets, ...counts]) stuck.add(e.at);
-      return;
     }
-    from.forEach((start, i) => zero(start, Math.min(lengths[i]!, tiff.length - start)));
   };
 
   const walkIfd = (offset: number, isThumbnail: boolean): boolean => {

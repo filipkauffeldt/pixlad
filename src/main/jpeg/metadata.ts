@@ -242,31 +242,34 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     return type === 3 ? u16(entry + 8) : u32(entry + 8);
   };
 
-  const valuesAt = (entry: number): number[] => {
+  const valuesAt = (entry: number): number[] | undefined => {
     const type = u16(entry + 2);
     const unit = type === 3 ? 2 : type === 4 ? 4 : 0;
     const count = u32(entry + 4);
     const size = unit * count;
     const base = size <= 4 ? entry + 8 : u32(entry + 8);
-    if (unit === 0 || count === 0 || base < 0 || base + size > tiff.length) return [];
+    if (unit === 0 || base < 0 || base + size > tiff.length) return undefined;
     return Array.from({ length: count }, (_, i) =>
       unit === 2 ? u16(base + i * 2) : u32(base + i * 4),
     );
   };
 
+  const stuck = new Set<number>();
   const zeroImageChunks = (
     entries: Array<{ tag: number; at: number }>,
     offsetsTag: number,
     countsTag: number,
   ): void => {
-    const offsets = entries.find((e) => e.tag === offsetsTag);
-    const counts = entries.find((e) => e.tag === countsTag);
-    if (!offsets || !counts) return;
-    const lengths = valuesAt(counts.at);
-    valuesAt(offsets.at).forEach((from, i) => {
-      const length = lengths[i] ?? 0;
-      zero(from, Math.min(length, tiff.length - from));
-    });
+    const offsets = entries.filter((e) => e.tag === offsetsTag);
+    const counts = entries.filter((e) => e.tag === countsTag);
+    if (offsets.length === 0 && counts.length === 0) return;
+    const from = offsets.length === 1 ? valuesAt(offsets[0]!.at) : undefined;
+    const lengths = counts.length === 1 ? valuesAt(counts[0]!.at) : undefined;
+    if (!from || !lengths || lengths.length < from.length) {
+      for (const e of [...offsets, ...counts]) stuck.add(e.at);
+      return;
+    }
+    from.forEach((start, i) => zero(start, Math.min(lengths[i]!, tiff.length - start)));
   };
 
   const walkIfd = (offset: number, isThumbnail: boolean): void => {
@@ -301,7 +304,7 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
         removed.push('EXIF preview');
       }
     }
-    const kept = entries.filter((e) => !DOOMED_TAGS.has(e.tag));
+    const kept = entries.filter((e) => !DOOMED_TAGS.has(e.tag) || stuck.has(e.at));
     if (kept.length !== entries.length) {
       const raw = Buffer.from(tiff.subarray(offset + 2, offset + 2 + count * 12));
       const end = offset + 2 + count * 12 + 4;

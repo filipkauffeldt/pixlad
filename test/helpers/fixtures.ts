@@ -359,6 +359,41 @@ export function exifWithRawPreview(options: RawPreviewExifOptions): RawSegment {
   return { marker: 0xe1, payload: Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]) };
 }
 
+export interface RawIfdEntry {
+  tag: number;
+  type: number;
+  count: number;
+  /** Written as is into the four value bytes, or as an offset into `data` when `inData` is set. */
+  value: number;
+  inData?: boolean;
+}
+
+export function exifFromIfds(ifds: RawIfdEntry[][], data: (dataAt: number) => Buffer): RawSegment {
+  const ifdSize = (entries: RawIfdEntry[]): number => 2 + entries.length * 12 + 4;
+  const dataAt = 8 + ifds.reduce((sum, entries) => sum + ifdSize(entries), 0);
+  const body = data(dataAt);
+  const tiff = Buffer.alloc(dataAt + body.length);
+  tiff.write('II', 0, 'latin1');
+  tiff.writeUInt16LE(42, 2);
+  tiff.writeUInt32LE(8, 4);
+  let at = 8;
+  ifds.forEach((entries, n) => {
+    tiff.writeUInt16LE(entries.length, at);
+    entries.forEach((e, i) => {
+      const entryAt = at + 2 + i * 12;
+      tiff.writeUInt16LE(e.tag, entryAt);
+      tiff.writeUInt16LE(e.type, entryAt + 2);
+      tiff.writeUInt32LE(e.count, entryAt + 4);
+      tiff.writeUInt32LE(e.value + (e.inData ? dataAt : 0), entryAt + 8);
+    });
+    const next = n + 1 < ifds.length ? at + ifdSize(entries) : 0;
+    tiff.writeUInt32LE(next, at + 2 + entries.length * 12);
+    at += ifdSize(entries);
+  });
+  body.copy(tiff, dataAt);
+  return { marker: 0xe1, payload: Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]) };
+}
+
 // --------------------------------------------------------------------- IPTC, XMP, MPF, JFIF
 
 export function iptcSegment(options: { photoshopThumbnail?: Buffer } = {}): RawSegment {

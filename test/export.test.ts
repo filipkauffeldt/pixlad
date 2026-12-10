@@ -19,6 +19,7 @@ import {
   customXmpSegment,
   decodeRaw,
   encodeJpeg,
+  exifFromIfds,
   exifSegment,
   exifWithRawPreview,
   googleStandardXmp,
@@ -32,6 +33,7 @@ import {
   syntheticPhoto,
   withSegments,
   xmpSegment,
+  type RawIfdEntry,
   type RawPreviewExifOptions,
   type RawSegment,
   type Rgb,
@@ -339,6 +341,118 @@ describe('uncompressed image data in EXIF', () => {
     const written = await readFile(result.path);
     for (let i = 0; i < 3; i++) expect(containsChunk(written, i)).toBe(false);
     expect(inspectJpegPreviews(written)).toEqual([]);
+  });
+});
+
+const CHUNK_LENGTH = rawPreviewChunk(0).length;
+const OFFSETS_ARRAY = 2 * CHUNK_LENGTH;
+const COUNTS_ARRAY = OFFSETS_ARRAY + 8;
+
+const longs = (...values: number[]): Buffer => {
+  const out = Buffer.alloc(values.length * 4);
+  values.forEach((v, i) => out.writeUInt32LE(v, i * 4));
+  return out;
+};
+
+const imageData = (dataAt: number): Buffer =>
+  Buffer.concat([
+    rawPreviewChunk(0),
+    rawPreviewChunk(1),
+    longs(dataAt, dataAt + CHUNK_LENGTH),
+    longs(CHUNK_LENGTH, CHUNK_LENGTH),
+  ]);
+
+const offsetsEntry = (tag: number, over: Partial<RawIfdEntry> = {}): RawIfdEntry => ({
+  tag,
+  type: 4,
+  count: 2,
+  value: OFFSETS_ARRAY,
+  inData: true,
+  ...over,
+});
+
+const countsEntry = (tag: number, over: Partial<RawIfdEntry> = {}): RawIfdEntry => ({
+  tag,
+  type: 4,
+  count: 2,
+  value: COUNTS_ARRAY,
+  inData: true,
+  ...over,
+});
+
+const firstChunk = { count: 1, value: 0 };
+const secondChunk = { count: 1, value: CHUNK_LENGTH };
+const inlineLength = { count: 1, value: CHUNK_LENGTH, inData: false };
+
+function expectNoUnflaggedChunk(payload: Uint8Array, chunks = 2): void {
+  const indexes = Array.from({ length: chunks }, (_, i) => i);
+  for (const i of indexes) expect(containsChunk(payload, i)).toBe(true);
+
+  const scrubbed = scrubExif(payload).payload;
+
+  const leaked = indexes.some((i) => containsChunk(scrubbed, i));
+  const flagged = inspectJpegPreviews(jpegWithApp1(scrubbed)).length > 0;
+  expect(!leaked || flagged, 'chunk bytes remain and the preview check reports nothing').toBe(true);
+}
+
+describe('image data the scrubber cannot account for', () => {
+  const ifd0 = (...entries: RawIfdEntry[]): Uint8Array =>
+    exifFromIfds([entries], imageData).payload;
+
+  it('is flagged when strip offsets have no byte counts', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111)));
+  });
+
+  it('is flagged when tile offsets have no byte counts', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x144)));
+  });
+
+  it('is flagged when the byte counts are fewer than the offsets', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111), countsEntry(0x117, inlineLength)));
+  });
+
+  for (const [name, type] of [
+    ['an undefined type', 0],
+    ['SLONG', 9],
+  ] as const) {
+    it(`is flagged when the strip offsets are ${name}`, () => {
+      expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111, { type }), countsEntry(0x117)));
+    });
+  }
+
+  it('is flagged when the byte counts are SLONG', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111), countsEntry(0x117, { type: 9 })));
+  });
+
+  it('is flagged when a second strip offsets entry points at another chunk', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, inlineLength),
+        offsetsEntry(0x111, { ...secondChunk }),
+      ),
+    );
+  });
+
+  it('is zeroed when strips and tiles share an IFD', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, inlineLength),
+        offsetsEntry(0x144, { ...secondChunk }),
+        countsEntry(0x145, inlineLength),
+      ),
+    );
+  });
+
+  it('is flagged when the tiles in an IFD with valid strips have no byte counts', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, inlineLength),
+        offsetsEntry(0x144, { ...secondChunk }),
+      ),
+    );
   });
 });
 

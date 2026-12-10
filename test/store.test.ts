@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PhotoInfo } from '../src/shared/ipc';
 import type { Rect } from '../src/shared/types';
-import { actions, currentPhoto, getState, type PhotoState } from '../src/renderer/store';
+import {
+  actions,
+  currentPhoto,
+  getState,
+  isUnexported,
+  type PhotoState,
+} from '../src/renderer/store';
 
 const api = {
   addPaths: vi.fn(),
@@ -139,6 +145,53 @@ describe('redo', () => {
     api.exportPhoto.mockResolvedValueOnce({ ok: true, overwrote: false, name: 'a_edit.jpg' });
     await actions.exportPhoto(photo().info.id);
     expect(photo().redo).toHaveLength(1);
+  });
+});
+
+describe('replacing the original', () => {
+  const replaced = { ok: true, overwrote: true, name: 'a.jpg' };
+
+  /** Starts an export that stays running until `finish` is called. */
+  function exportInFlight(): { done: Promise<boolean>; finish: () => void } {
+    let finish = (): void => undefined;
+    api.exportPhoto.mockReturnValueOnce(
+      new Promise((resolve) => (finish = () => resolve(replaced))),
+    );
+    return { done: actions.exportPhoto(photo().info.id), finish };
+  }
+
+  it('takes the areas it burned in out of the list', async () => {
+    await addPhoto();
+    draw(0.1);
+    draw(0.3);
+    api.exportPhoto.mockResolvedValueOnce(replaced);
+    await actions.exportPhoto(photo().info.id);
+    expect(photo().areas).toEqual([]);
+    expect(isUnexported(photo())).toBe(false);
+  });
+
+  it('keeps an area that was switched off, since the file has none of it', async () => {
+    await addPhoto();
+    draw(0.1);
+    draw(0.3);
+    actions.toggleArea(0);
+    api.exportPhoto.mockResolvedValueOnce(replaced);
+    await actions.exportPhoto(photo().info.id);
+    expect(xs()).toEqual([0.1]);
+    expect(photo().areas[0]!.enabled).toBe(false);
+    expect(isUnexported(photo())).toBe(false);
+    expect(photo().exportedRev).toBe(photo().rev);
+  });
+
+  it('keeps what was drawn while it ran', async () => {
+    await addPhoto();
+    draw(0.1);
+    const running = exportInFlight();
+    draw(0.5);
+    running.finish();
+    await running.done;
+    expect(xs()).toEqual([0.5]);
+    expect(isUnexported(photo())).toBe(true);
   });
 });
 

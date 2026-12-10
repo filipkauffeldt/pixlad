@@ -667,7 +667,7 @@ export const actions = {
     if (!photo || !hasMosaic(photo)) return false;
     const rev = photo.rev;
     const op = opOf(photo);
-    const exportedAreas = photo.areas;
+    const exportedAreas = photo.areas.filter((area) => area.enabled);
     updatePhoto(id, (p) => ({ ...p, status: 'exporting', message: 'Exporting…' }));
     const result = await window.api.exportPhoto(id, op);
     if (result.ok && result.overwrote) {
@@ -676,17 +676,17 @@ export const actions = {
       updatePhoto(id, (p) => {
         const areas = p.areas.filter((area) => !exportedAreas.includes(area));
         const nextRev = p.rev + 1;
-        return {
+        const next = {
           ...p,
           areas,
           undo: [],
           redo: [],
           rev: nextRev,
-          exportedRev: areas.length === 0 ? nextRev : p.exportedRev,
-          status: 'exported',
+          status: 'exported' as const,
           fileVersion: p.fileVersion + 1,
           message: `Saved over ${result.name}`,
         };
+        return { ...next, exportedRev: hasMosaic(next) ? p.exportedRev : nextRev };
       });
     } else if (result.ok) {
       updatePhoto(id, (p) => ({

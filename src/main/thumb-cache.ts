@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Filip Kauffeldt
 export class ThumbCache {
   private readonly entries = new Map<string, Buffer>();
   private readonly renders = new Map<string, object>();

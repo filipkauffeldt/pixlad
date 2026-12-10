@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
 import { readFile } from 'node:fs/promises';
+import { escapeRegExp, googleImageProperties } from './xmp-names';
 
 // Ported from editing-experiment packages/export (GPL-3.0-or-later). It is an allowlist: only
 // JFIF without a thumbnail, ICC, clean EXIF, clean XMP, clean Photoshop IRB and the Adobe marker
@@ -15,6 +16,7 @@ export type PreviewFindingKind =
   | 'exif-embedded-jpeg'
   | 'photoshop-thumbnail'
   | 'xmp-thumbnail'
+  | 'xmp-embedded-image'
   | 'jfif-thumbnail'
   | 'unexpected-app'
   | 'unexpected-app0'
@@ -574,7 +576,31 @@ function inspectXmp(body: Uint8Array, findings: PreviewFinding[]): void {
     if (/:thumbnails[\s>]/i.test(text)) {
       findings.push({ kind: 'xmp-thumbnail', detail: 'Thumbnails property' });
     }
+    for (const property of googleImageProperties(text)) {
+      if (new RegExp(`[<\\s]${escapeRegExp(property)}(?=[\\s=/>])`, 'i').test(text)) {
+        findings.push({ kind: 'xmp-embedded-image', detail: property });
+      }
+    }
+    if (hasLongBase64Run(text)) {
+      findings.push({ kind: 'xmp-embedded-image', detail: 'base64 data' });
+    }
   }
+}
+
+const MIN_BASE64_CHARACTERS = 1024;
+const XML_LINE_BREAK = /\s|&#x?[0-9a-f]+;/gi;
+const BASE64_CHUNK = '[A-Za-z0-9+/_-]{16,}={0,2}';
+const BASE64_RUN = new RegExp(`${BASE64_CHUNK}(?:(?:\\s|&#x?[0-9a-f]+;)+${BASE64_CHUNK})*`, 'gi');
+
+/**
+ * A base64 payload of a kilobyte or more, in one piece or wrapped into lines. Each line must be at
+ * least 16 characters, so prose never matches: its words are shorter than that.
+ */
+function hasLongBase64Run(text: string): boolean {
+  for (const [run] of text.matchAll(BASE64_RUN)) {
+    if (run.replace(XML_LINE_BREAK, '').length >= MIN_BASE64_CHARACTERS) return true;
+  }
+  return false;
 }
 
 function decodeUtf16be(body: Uint8Array): string {

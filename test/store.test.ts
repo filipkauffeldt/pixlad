@@ -342,3 +342,152 @@ describe('exporting while outlines are traced', () => {
     expect(getState().batch).toMatchObject({ finished: true, waiting: undefined });
   });
 });
+
+describe('Export all while a single export runs', () => {
+  const pending: Record<string, ((outcome: unknown) => void)[]> = {};
+  const inFlight: Record<string, number> = {};
+  let overlapped = false;
+  const saved = { ok: true, name: 'x_edit.jpg', replaced: false };
+
+  beforeEach(async () => {
+    const extra = api as typeof api & Record<string, unknown>;
+    extra['settings'] = vi.fn().mockResolvedValue({
+      exportTarget: 'suffix',
+      exportChosen: true,
+      checkForUpdates: false,
+      afterExport: 'keep',
+      theme: 'dark',
+    });
+    await actions.loadSettings();
+    for (const { info } of getState().photos) {
+      actions.remove(info.id);
+      actions.answerRemovePhoto(true);
+    }
+    for (const id of Object.keys(pending)) delete pending[id];
+    for (const id of Object.keys(inFlight)) delete inFlight[id];
+    overlapped = false;
+    api.exportPhoto.mockImplementation(
+      (id: string) =>
+        new Promise((resolve) => {
+          overlapped ||= (inFlight[id] ?? 0) > 0;
+          inFlight[id] = (inFlight[id] ?? 0) + 1;
+          (pending[id] ??= []).push((outcome) => {
+            inFlight[id]!--;
+            resolve(outcome);
+          });
+        }),
+    );
+  });
+
+  const settle = (id: string, outcome: unknown = saved): void => {
+    pending[id]!.shift()!(outcome);
+  };
+
+  it('waits for the running export instead of starting a second one for the photo', async () => {
+    const first = await addPhoto();
+    draw(0.1);
+    const second = await addPhoto();
+    draw(0.5);
+    actions.select(first.id);
+
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    await vi.waitFor(() => expect(pending[first.id]).toHaveLength(1));
+    expect(pending[second.id]).toBeUndefined();
+
+    settle(first.id);
+    await vi.waitFor(() => expect(pending[second.id]).toHaveLength(1));
+    settle(second.id);
+    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
+    await Promise.all([single, all]);
+
+    expect(overlapped).toBe(false);
+    expect(api.exportPhoto.mock.calls.map(([id]) => id)).toEqual([first.id, second.id]);
+    expect(getState().batch).toMatchObject({ finished: true, total: 2, ok: 2, failed: [] });
+  });
+
+  it('counts a photo the single export covered as exported', async () => {
+    const only = await addPhoto();
+    draw(0.1);
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    settle(only.id);
+    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
+    await Promise.all([single, all]);
+
+    expect(api.exportPhoto).toHaveBeenCalledOnce();
+    expect(getState().batch).toMatchObject({ finished: true, total: 1, ok: 1, failed: [] });
+  });
+
+  it('counts a photo whose single export replaced the original as exported', async () => {
+    const only = await addPhoto();
+    draw(0.1);
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    settle(only.id, { ok: true, overwrote: true, name: 'x.jpg' });
+    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
+    await Promise.all([single, all]);
+
+    expect(api.exportPhoto).toHaveBeenCalledOnce();
+    expect(getState().batch).toMatchObject({ finished: true, total: 1, ok: 1, failed: [] });
+  });
+
+  it('exports a photo again when the single export failed', async () => {
+    const only = await addPhoto();
+    draw(0.1);
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    settle(only.id, { ok: false, message: 'Disk full' });
+    await vi.waitFor(() => expect(pending[only.id]).toHaveLength(1));
+    settle(only.id);
+    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
+    await Promise.all([single, all]);
+
+    expect(overlapped).toBe(false);
+    expect(getState().batch).toMatchObject({ finished: true, total: 1, ok: 1, failed: [] });
+  });
+
+  it('exports a photo that was edited while its single export ran', async () => {
+    const only = await addPhoto();
+    draw(0.1);
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    draw(0.5);
+    settle(only.id);
+    await vi.waitFor(() => expect(pending[only.id]).toHaveLength(1));
+    settle(only.id);
+    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
+    await Promise.all([single, all]);
+
+    expect(overlapped).toBe(false);
+    expect(api.exportPhoto).toHaveBeenCalledTimes(2);
+    expect(getState().batch).toMatchObject({ finished: true, total: 1, ok: 1, failed: [] });
+  });
+
+  it('can be cancelled while it waits for the running export', async () => {
+    const only = await addPhoto();
+    draw(0.1);
+    const single = actions.exportCurrent();
+    const all = actions.exportAll();
+    actions.cancelExportAll();
+    await vi.waitFor(() => expect(getState().batch?.finished).toBe(true));
+    await all;
+    expect(getState().batch).toMatchObject({ finished: true, cancelled: 1, ok: 0 });
+
+    settle(only.id);
+    await single;
+    expect(api.exportPhoto).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Export on a photo the batch is exporting blocked', async () => {
+    const only = await addPhoto();
+    draw(0.1);
+    const all = actions.exportAll();
+    await vi.waitFor(() => expect(pending[only.id]).toHaveLength(1));
+    await actions.exportCurrent();
+    expect(api.exportPhoto).toHaveBeenCalledOnce();
+
+    settle(only.id);
+    await all;
+  });
+});

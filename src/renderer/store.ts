@@ -947,10 +947,20 @@ export const actions = {
           break;
         }
       }
-      const photo = state.photos.find((p) => p.info.id === id);
+      const find = (): PhotoState | undefined => state.photos.find((p) => p.info.id === id);
+      const exporting = find()?.status === 'exporting';
+      if (exporting) {
+        await until(() => find()?.status !== 'exporting' || state.batch?.cancelling === true);
+        if (state.batch?.cancelling) {
+          cancelFrom(index);
+          break;
+        }
+      }
+      const photo = find();
       const name = photo?.info.name ?? id;
       let ok = false;
-      if (photo && hasMosaic(photo)) ok = await actions.exportPhoto(id, true);
+      if (photo && exporting && photo.status === 'exported' && !isUnexported(photo)) ok = true;
+      else if (photo && hasMosaic(photo)) ok = await actions.exportPhoto(id, true);
       if (ok) exported.push(id);
       else if (!photo) {
         set((s) => ({ batch: s.batch && { ...s.batch, total: s.batch.total - 1 } }));

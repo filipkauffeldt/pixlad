@@ -17,6 +17,7 @@ import {
   decodeRaw,
   encodeJpeg,
   exifSegment,
+  googleStandardXmp,
   iccSegments,
   iptcSegment,
   jfifSegment,
@@ -405,6 +406,50 @@ describe('XMP that embeds an image', () => {
 
   const holds = (data: Buffer, base64: string): boolean =>
     data.includes(Buffer.from(base64.slice(100, 300), 'latin1'));
+
+  it('drops extended XMP carrying GImage:Data, and the pointer to it', async () => {
+    const segments = [
+      googleStandardXmp(),
+      customXmpSegment({
+        extended: true,
+        namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}"`,
+        attributes: `GImage:Data="${originalBase64}"`,
+      }),
+    ];
+    const { source, out, removed } = await scrubbed(segments);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(out.includes(Buffer.from('http://ns.adobe.com/xmp/extension/'))).toBe(false);
+    expect(out.includes(Buffer.from('HasExtendedXMP'))).toBe(false);
+    expect(out.includes(Buffer.from('GImage:Mime="image/jpeg"'))).toBe(true);
+    expect(removed).toContain('extended XMP');
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('drops extended XMP even when nothing in it looks like a thumbnail', async () => {
+    const { out } = await scrubbed([
+      googleStandardXmp(),
+      customXmpSegment({ extended: true, attributes: 'xmp:Rating="3"' }),
+    ]);
+    expect(out.includes(Buffer.from('http://ns.adobe.com/xmp/extension/'))).toBe(false);
+  });
+
+  it('leaves no trace of the original in an export of a file with extended XMP', async () => {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [
+      googleStandardXmp(),
+      customXmpSegment({
+        extended: true,
+        namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}" ${GDEPTH}`,
+        attributes: `GImage:Data="${originalBase64}" GDepth:Data="${depthBase64}"`,
+      }),
+    ]);
+    const result = await exportEdit({ sourcePath: await write(jpeg), op });
+    const written = await readFile(result.path);
+    expect(holds(written, originalBase64)).toBe(false);
+    expect(holds(written, depthBase64)).toBe(false);
+    expect(inspectJpegPreviews(written)).toEqual([]);
+  });
 
   const forms = {
     'GImage:Data attribute': {

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Filip Kauffeldt
 const GOOGLE_IMAGE_NAMESPACE = 'http://ns.google.com/photos/1.0/image/';
 const GOOGLE_DEPTH_NAMESPACE = 'http://ns.google.com/photos/1.0/depthmap/';
+const XMP_NOTE_NAMESPACE = 'http://ns.adobe.com/xmp/note/';
 
 export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
 
@@ -26,4 +27,9 @@ export function googleImageProperties(text: string): string[] {
     ...qualified(prefixesBoundTo(text, GOOGLE_IMAGE_NAMESPACE, 'GImage'), 'Data'),
     ...qualified(prefixesBoundTo(text, GOOGLE_DEPTH_NAMESPACE, 'GDepth'), 'Data', 'Confidence'),
   ];
+}
+
+/** The property in standard XMP that points at extended XMP. */
+export function extendedXmpPointers(text: string): string[] {
+  return qualified(prefixesBoundTo(text, XMP_NOTE_NAMESPACE, 'xmpNote'), 'HasExtendedXMP');
 }

@@ -269,16 +269,13 @@ export function exifSegment(options: ExifOptions = {}): RawSegment {
 }
 
 export interface RawPreviewExifOptions {
-  /** The IFD that carries the strip or tile tags. */
   where: 'ifd0' | 'subifd' | 'ifd1';
   tiles?: boolean;
   chunks: number;
-  /** TIFF type of the offset and byte-count arrays: 3 = SHORT, 4 = LONG. */
   type: 3 | 4;
   bigEndian?: boolean;
 }
 
-/** The pixel bytes of one strip or tile; each chunk has its own value, so each can be searched for. */
 export function rawPreviewChunk(index: number): Buffer {
   return Buffer.alloc(24, 0x60 + index);
 }
@@ -289,7 +286,6 @@ interface IfdEntry {
   values: number[];
 }
 
-/** An EXIF block with uncompressed image data in strips or tiles, as a thumbnail or preview. */
 export function exifWithRawPreview(options: RawPreviewExifOptions): RawSegment {
   const { where, tiles = false, chunks: chunkCount, type, bigEndian = false } = options;
   const chunks = Array.from({ length: chunkCount }, (_, i) => rawPreviewChunk(i));

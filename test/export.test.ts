@@ -525,6 +525,131 @@ describe('an IFD1 the scrubber cannot walk', () => {
   });
 });
 
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Rewrites fields of the strip or tile entries in place, leaving the chunk bytes and every
+ * reference to them alone. A mutation that moved or hid a reference would orphan a chunk, which
+ * nothing can detect, so only the fields the scrubber has to fail closed on are touched: the byte
+ * counts entry (tag, type, count, array), the offsets entry's tag and type, and IFD1's entry
+ * count. Lengths only take values that cover a whole chunk or are zero, so a chunk is either
+ * zeroed whole or left with a tag for the preview check to find.
+ */
+function mutateImageDataFields(source: Buffer, random: () => number): Buffer {
+  const out = Buffer.from(source);
+  const header = 6;
+  const little = out[header] === 0x49;
+  const r16 = (at: number): number =>
+    little ? out.readUInt16LE(header + at) : out.readUInt16BE(header + at);
+  const r32 = (at: number): number =>
+    little ? out.readUInt32LE(header + at) : out.readUInt32BE(header + at);
+  const w16 = (at: number, v: number): void =>
+    void (little ? out.writeUInt16LE(v, header + at) : out.writeUInt16BE(v, header + at));
+  const w32 = (at: number, v: number): void =>
+    void (little ? out.writeUInt32LE(v, header + at) : out.writeUInt32BE(v, header + at));
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
+
+  const entries: Array<{ tag: number; at: number }> = [];
+  let ifd1At: number | undefined;
+  const queue = [r32(4)];
+  for (let at = queue.shift(); at !== undefined; at = queue.shift()) {
+    const count = r16(at);
+    for (let i = 0; i < count; i++) {
+      const entry = at + 2 + i * 12;
+      entries.push({ tag: r16(entry), at: entry });
+      if (r16(entry) === 0x14a) queue.push(r32(entry + 8));
+    }
+    const next = r32(at + 2 + count * 12);
+    if (next !== 0) {
+      ifd1At = next;
+      queue.push(next);
+    }
+  }
+  const offsets = entries.find((e) => e.tag === 0x111 || e.tag === 0x144)!.at;
+  const counts = entries.find((e) => e.tag === 0x117 || e.tag === 0x145)!.at;
+  const countsType = r16(counts + 2);
+  const countsCount = r32(counts + 4);
+  const width = countsType === 3 ? 2 : 4;
+  const countsArray = width * countsCount > 4 ? r32(counts + 8) : undefined;
+
+  const mutations: Array<() => void> = [
+    () => w16(counts, pick([0x111, 0x117, 0x144, 0x145, 0x112, 0x9999])),
+    () => w16(counts + 2, pick([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])),
+    () =>
+      w32(
+        counts + 4,
+        pick([
+          0,
+          countsCount,
+          0xffffffff,
+          ...(countsArray === undefined ? [] : [countsCount + 1, countsCount + 2]),
+        ]),
+      ),
+    () => w16(offsets, pick([0x111, 0x144])),
+    () => w16(offsets + 2, pick([0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13])),
+  ];
+  if (countsArray !== undefined) {
+    mutations.push(() => {
+      const lengths =
+        width === 2 ? [0, CHUNK_LENGTH, 0xffff] : [0, CHUNK_LENGTH, 100000, 0xffffffff];
+      const at = countsArray + width * Math.floor(random() * countsCount);
+      if (width === 2) w16(at, pick(lengths));
+      else w32(at, pick(lengths));
+    });
+  }
+  if (ifd1At !== undefined) {
+    const original = r16(ifd1At);
+    mutations.push(() => w16(ifd1At, original + Math.floor(random() * (600 - original))));
+  }
+
+  for (let n = 1 + Math.floor(random() * 3); n > 0; n--) pick(mutations)();
+  return out;
+}
+
+describe('scrubbing EXIF with damaged strip and tile fields', () => {
+  const placements = rawPreviewPlacements.map(({ where, tiles }) => ({ where, tiles }));
+
+  it('leaves no chunk bytes behind unless the preview check reports the block', () => {
+    const random = seededRandom(0x5eed);
+    const outcomes = { clean: 0, flagged: 0 };
+    for (let run = 0; run < 4000; run++) {
+      const placement = placements[Math.floor(random() * placements.length)]!;
+      const chunks = 1 + Math.floor(random() * 3);
+      const { payload } = exifWithRawPreview({
+        ...placement,
+        chunks,
+        type: random() < 0.5 ? 3 : 4,
+        bigEndian: random() < 0.5,
+      });
+      const regions = Array.from({ length: chunks }, (_, i) => {
+        const at = payload.indexOf(rawPreviewChunk(i));
+        return [at, at + CHUNK_LENGTH] as const;
+      });
+      const damaged = mutateImageDataFields(payload, random);
+
+      const scrubbed = scrubExif(damaged).payload;
+
+      const flagged = inspectJpegPreviews(jpegWithApp1(scrubbed)).length > 0;
+      const leaked = regions.some(([from, to]) => scrubbed.subarray(from, to).some((b) => b !== 0));
+      expect(!leaked || flagged, `run ${run}: chunk bytes remain and nothing is reported`).toBe(
+        true,
+      );
+      outcomes[flagged ? 'flagged' : 'clean']++;
+    }
+    expect(outcomes.clean).toBeGreaterThan(100);
+    expect(outcomes.flagged).toBeGreaterThan(100);
+  });
+});
+
 describe('the preview check and uncompressed image data in EXIF', () => {
   for (const placement of rawPreviewPlacements) {
     for (const type of [3, 4] as const) {

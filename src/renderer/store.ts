@@ -679,8 +679,8 @@ export const actions = {
     updatePhoto(id, (p) => ({ ...p, status: 'exporting', message: 'Exporting…' }));
     const result = await window.api.exportPhoto(id, op);
     if (result.ok && result.overwrote) {
-      // The file now holds these areas and they cannot be taken out again, so they stop being
-      // edits. Only what was drawn while the export ran is still to be exported.
+      // The file now holds the areas that were on and they cannot be taken out again, so they stop
+      // being edits. Areas that were off, and anything drawn while the export ran, are still edits.
       updatePhoto(id, (p) => {
         const areas = withoutBurnedAreas(p.areas, exportedIds);
         const nextRev = p.rev + 1;

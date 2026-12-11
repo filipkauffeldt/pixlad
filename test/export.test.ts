@@ -1326,24 +1326,121 @@ describe('image data under a table that other image data overlaps', () => {
     size: number,
     ifds: Array<{ at: number; entries: Entry[]; next: number; count?: number }>,
     chunkAt: number,
+    { little = true, ifd0 = 8, longs = [] as Array<[at: number, value: number]> } = {},
   ): Uint8Array => {
     const tiff = Buffer.alloc(size);
-    tiff.write('II', 0, 'latin1');
-    tiff.writeUInt16LE(42, 2);
-    tiff.writeUInt32LE(8, 4);
+    const w16 = (v: number, at: number): number =>
+      little ? tiff.writeUInt16LE(v, at) : tiff.writeUInt16BE(v, at);
+    const w32 = (v: number, at: number): number =>
+      little ? tiff.writeUInt32LE(v, at) : tiff.writeUInt32BE(v, at);
+    tiff.write(little ? 'II' : 'MM', 0, 'latin1');
+    w16(42, 2);
+    w32(ifd0, 4);
     for (const { at, entries, next, count } of ifds) {
-      tiff.writeUInt16LE(count ?? entries.length, at);
+      w16(count ?? entries.length, at);
       entries.forEach(([tag, type, n, value], i) => {
-        tiff.writeUInt16LE(tag, at + 2 + i * 12);
-        tiff.writeUInt16LE(type, at + 4 + i * 12);
-        tiff.writeUInt32LE(n, at + 6 + i * 12);
-        tiff.writeUInt32LE(value, at + 10 + i * 12);
+        w16(tag, at + 2 + i * 12);
+        w16(type, at + 4 + i * 12);
+        w32(n, at + 6 + i * 12);
+        w32(value, at + 10 + i * 12);
       });
-      if (count === undefined) tiff.writeUInt32LE(next, at + 2 + entries.length * 12);
+      if (count === undefined) w32(next, at + 2 + entries.length * 12);
     }
+    for (const [at, value] of longs) w32(value, at);
     rawPreviewChunk(0).copy(tiff, chunkAt);
     return Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]);
   };
+
+  for (const little of [true, false]) {
+    it(`is flagged when a thumbnail covers the IFD0 pointer (${little ? 'II' : 'MM'})`, () => {
+      expectNoUnflaggedChunk(
+        block(
+          400,
+          [
+            {
+              at: 8,
+              entries: [
+                [0x201, 4, 1, little ? 5 : 4],
+                [0x202, 4, 1, 3],
+              ],
+              next: 0,
+            },
+            {
+              at: 0x108,
+              entries: [
+                [0x111, 4, 1, 300],
+                [0x8769, 4, 1, 8],
+              ],
+              next: 0,
+            },
+          ],
+          300,
+          { little, ifd0: 0x108 },
+        ),
+        1,
+      );
+    });
+  }
+
+  const exifPointers: Array<[string, Entry, boolean, Array<[number, number]>]> = [
+    ['a SHORT', [0x8769, 3, 1, 200 << 16], false, []],
+    ['a SHORT with a padding byte', [0x8769, 3, 1, 200 | (1 << 16)], true, []],
+    ['two SHORT', [0x8769, 3, 2, 200 | (201 << 16)], true, []],
+    [
+      'two LONG',
+      [0x8769, 4, 2, 400],
+      true,
+      [
+        [400, 200],
+        [404, 480],
+      ],
+    ],
+  ];
+  for (const [label, pointer, little, longs] of exifPointers) {
+    it(`is flagged when a thumbnail covers an IFD named by ${label} Exif pointer`, () => {
+      expectNoUnflaggedChunk(
+        block(
+          500,
+          [
+            { at: 8, entries: [pointer, [0x201, 4, 1, 200], [0x202, 4, 1, 60]], next: 0 },
+            { at: 200, entries: [[0x111, 4, 1, 300]], next: 0 },
+          ],
+          300,
+          { little, longs },
+        ),
+        1,
+      );
+    });
+  }
+
+  it('is flagged when a thumbnail rewrites a SubIFD pointer array', () => {
+    expectNoUnflaggedChunk(
+      block(
+        500,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x14a, 4, 2, 400],
+              [0x201, 4, 1, 405],
+              [0x202, 4, 1, 1],
+            ],
+            next: 0,
+          },
+          { at: 456, entries: [[0x111, 4, 1, 300]], next: 0 },
+          { at: 480, entries: [], next: 0 },
+        ],
+        300,
+        {
+          longs: [
+            [400, 480],
+            [404, 456],
+          ],
+        },
+      ),
+      1,
+    );
+  });
 
   it('is flagged when a strip covers the next IFD table', () => {
     expectNoUnflaggedChunk(

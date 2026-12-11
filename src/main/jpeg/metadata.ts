@@ -7,6 +7,7 @@ import {
   escapeRegExp,
   extendedXmpPointers,
   googleImageProperties,
+  joinExtendedXmp,
 } from './xmp-names';
 
 /**
@@ -16,7 +17,8 @@ import {
  * Kept: JFIF without thumbnail, EXIF (IFD1 thumbnail and preview tags removed, embedded JPEG
  * streams zeroed), XMP (thumbnail and embedded-image properties removed), ICC profile chunks
  * (untouched), Photoshop IRB with IPTC (thumbnail resources removed), Adobe marker, comments.
- * Dropped: extended XMP, MPF and every other APPn segment, and anything after EOI, because none of
+ * Extended XMP is kept as it is unless it holds an image; then it is dropped with its pointer.
+ * Dropped: MPF and every other APPn segment, and anything after EOI, because none of
  * that can be shown to be free of a preview of the unretouched picture.
  */
 export interface ScrubResult {
@@ -32,6 +34,13 @@ const startsWith = (b: Uint8Array, text: string): boolean => latin1(b, 0, text.l
 export function scrubSegments(segments: readonly Segment[]): ScrubResult {
   const kept: Segment[] = [];
   const removed: string[] = [];
+  // Extended XMP is one document split over several segments, checked by a digest; keep it whole
+  // or drop it whole.
+  const extended = segments.filter((s) => s.marker === 0xe1 && startsWith(s.payload, XMP_EXT));
+  const dropExtended =
+    extended.length > 0 &&
+    scrubXmp(latin1(joinExtendedXmp(extended.map((s) => s.payload)))).removed.length > 0;
+
   for (const segment of segments) {
     const { marker, payload } = segment;
     if (marker === 0xfe) {
@@ -57,16 +66,19 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
         const text = latin1(payload, head);
         const scrubbed = scrubXmp(text);
         removed.push(...scrubbed.removed);
+        const clean = dropExtended
+          ? extendedXmpPointers(scrubbed.text).reduce(removeProperty, scrubbed.text)
+          : scrubbed.text;
         kept.push({
           marker,
           payload: Buffer.concat([
             Buffer.from(payload.subarray(0, head)),
-            Buffer.from(scrubbed.text, 'latin1'),
+            Buffer.from(clean, 'latin1'),
           ]),
         });
       } else if (startsWith(payload, XMP_EXT)) {
-        // Extended XMP exists to carry what does not fit in standard XMP, which is embedded images.
-        removed.push('extended XMP');
+        if (!dropExtended) kept.push(segment);
+        else if (extended[0] === segment) removed.push('extended XMP with an embedded image');
       } else removed.push('unknown APP1');
     } else if (marker === 0xe2) {
       if (startsWith(payload, 'ICC_PROFILE\0')) kept.push(segment);
@@ -118,12 +130,11 @@ function removeBase64Images(text: string): string {
 
 /**
  * Remove the XMP thumbnail properties and the namespace that declares them, the properties that
- * embed the original picture or its depth map, any property that holds a base64 image, and the
- * pointer to extended XMP.
+ * embed the original picture or its depth map, and any property that holds a base64 image.
  */
 export function scrubXmp(text: string): { text: string; removed: string[] } {
   const removed: string[] = [];
-  let result = text
+  const result = text
     .replace(/<(\w+):Thumbnails\b[^>]*>[\s\S]*?<\/\1:Thumbnails>/gi, '')
     .replace(/<(xmpGImg|xapGImg|xmpTNG|xmpTng):(\w+)\b[^>]*>[\s\S]*?<\/\1:\2>/g, '')
     .replace(/\s(xmpGImg|xapGImg|xmpTNG|xmpTng):\w+="[^"]*"/g, '')
@@ -132,8 +143,7 @@ export function scrubXmp(text: string): { text: string; removed: string[] } {
   const withImages = googleImageProperties(result).reduce(removeProperty, result);
   const withoutImages = removeBase64Images(withImages);
   if (withoutImages !== result) removed.push('XMP embedded image');
-  result = extendedXmpPointers(withoutImages).reduce(removeProperty, withoutImages);
-  return { text: result, removed };
+  return { text: withoutImages, removed };
 }
 
 /** Photoshop image resources: drop the thumbnails, scrub embedded XMP, keep IPTC verbatim. */

@@ -41,3 +41,18 @@ export function googleImageProperties(text: string): string[] {
 export function extendedXmpPointers(text: string): string[] {
   return qualified(prefixesBoundTo(text, XMP_NOTE_NAMESPACE, 'xmpNote'), 'HasExtendedXMP');
 }
+
+export const XMP_EXTENDED_HEADER = 'http://ns.adobe.com/xmp/extension/\0';
+const CHUNK_DATA = XMP_EXTENDED_HEADER.length + 32 + 4 + 4;
+
+/** Extended XMP put back together from its segments, in the order of their offsets. */
+export function joinExtendedXmp(payloads: readonly Uint8Array[]): Buffer {
+  const chunks = payloads
+    .filter((p) => p.length >= CHUNK_DATA)
+    .map((p) => ({
+      offset: Buffer.from(p.buffer, p.byteOffset, p.byteLength).readUInt32BE(CHUNK_DATA - 4),
+      data: p.subarray(CHUNK_DATA),
+    }))
+    .sort((a, b) => a.offset - b.offset);
+  return Buffer.concat(chunks.map((c) => c.data));
+}

@@ -396,32 +396,42 @@ export function exifFromIfds(ifds: RawIfdEntry[][], data: (dataAt: number) => Bu
 
 // --------------------------------------------------------------------- IPTC, XMP, MPF, JFIF
 
+export function iptcDataset(record: number, dataset: number, data: Buffer): Buffer {
+  const head = Buffer.from([0x1c, record, dataset, data.length >> 8, data.length & 255]);
+  return Buffer.concat([head, data]);
+}
+
+export function irbResource(id: number, data: Buffer): Buffer {
+  const head = Buffer.alloc(6);
+  head.write('8BIM', 0, 'latin1');
+  head.writeUInt16BE(id, 4);
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(data.length);
+  return Buffer.concat([head, Buffer.from([0, 0]), size, data, Buffer.alloc(data.length % 2)]);
+}
+
+export function photoshopSegment(resources: Buffer[]): RawSegment {
+  return {
+    marker: 0xed,
+    payload: Buffer.concat([Buffer.from('Photoshop 3.0\0', 'latin1'), ...resources]),
+  };
+}
+
 export function iptcSegment(options: { photoshopThumbnail?: Buffer } = {}): RawSegment {
-  const record = (dataset: number, text: string): Buffer => {
-    const data = Buffer.from(text, 'utf8');
-    const head = Buffer.from([0x1c, 2, dataset, data.length >> 8, data.length & 255]);
-    return Buffer.concat([head, data]);
-  };
+  const text = (dataset: number, value: string): Buffer =>
+    iptcDataset(2, dataset, Buffer.from(value, 'utf8'));
   const iptc = Buffer.concat([
-    record(5, 'Fixture object name'),
-    record(25, 'fixture-keyword'),
-    record(120, 'Caption written for the mosaic tests'),
+    text(5, 'Fixture object name'),
+    text(25, 'fixture-keyword'),
+    text(120, 'Caption written for the mosaic tests'),
   ]);
-  const resource = (id: number, data: Buffer): Buffer => {
-    const head = Buffer.alloc(6);
-    head.write('8BIM', 0, 'latin1');
-    head.writeUInt16BE(id, 4);
-    const size = Buffer.alloc(4);
-    size.writeUInt32BE(data.length);
-    return Buffer.concat([head, Buffer.from([0, 0]), size, data, Buffer.alloc(data.length % 2)]);
-  };
-  const parts = [Buffer.from('Photoshop 3.0\0', 'latin1'), resource(0x0404, iptc)];
+  const resources = [irbResource(0x0404, iptc)];
   if (options.photoshopThumbnail) {
     const header = Buffer.alloc(28);
     header.writeUInt32BE(1, 0);
-    parts.push(resource(0x040c, Buffer.concat([header, options.photoshopThumbnail])));
+    resources.push(irbResource(0x040c, Buffer.concat([header, options.photoshopThumbnail])));
   }
-  return { marker: 0xed, payload: Buffer.concat(parts) };
+  return photoshopSegment(resources);
 }
 
 export function xmpSegment(options: { thumbnail?: Buffer } = {}): RawSegment {

@@ -25,9 +25,12 @@ import {
   googleStandardXmp,
   splitExtendedXmp,
   iccSegments,
+  iptcDataset,
   iptcSegment,
+  irbResource,
   jfifSegment,
   mpfSegment,
+  photoshopSegment,
   rawPreviewChunk,
   segment,
   syntheticPhoto,
@@ -670,6 +673,148 @@ describe('the preview check and uncompressed image data in EXIF', () => {
       });
     }
   }
+});
+
+describe('Photoshop resources and IPTC', () => {
+  const chunk = Buffer.from('UNRETOUCHED-PIXELS-'.repeat(8), 'latin1');
+  const text = (dataset: number, value: string): Buffer =>
+    iptcDataset(2, dataset, Buffer.from(value, 'utf8'));
+  const extendedLength = (record: number, dataset: number, data: Buffer): Buffer => {
+    const head = Buffer.from([0x1c, record, dataset, 0x80, 4, 0, 0, 0, 0]);
+    head.writeUInt32BE(data.length, 5);
+    return Buffer.concat([head, data]);
+  };
+  const named = (id: number, name: string, data: Buffer): Buffer => {
+    const resource = irbResource(id, data);
+    const field = Buffer.concat([Buffer.from([name.length]), Buffer.from(name, 'latin1')]);
+    const padded = Buffer.concat([field, Buffer.alloc(field.length % 2)]);
+    return Buffer.concat([resource.subarray(0, 6), padded, resource.subarray(8)]);
+  };
+
+  async function exported(resources: Buffer[]): Promise<{ written: Buffer; removed: string[] }> {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [photoshopSegment(resources)]);
+    const result = await exportEdit({ sourcePath: await write(jpeg), op });
+    const written = await readFile(result.path);
+    expect(inspectJpegPreviews(written)).toEqual([]);
+    return { written, removed: result.removed };
+  }
+  const photoshopPayload = (jpeg: Buffer): Buffer | undefined => {
+    const app13 = parseHeader(jpeg).segments.find((s) => s.marker === 0xed);
+    return app13 && Buffer.from(app13.payload);
+  };
+
+  const previews: Array<[string, Buffer]> = [
+    ['2:202', iptcDataset(2, 202, chunk)],
+    ['2:202 with an extended length', extendedLength(2, 202, chunk)],
+    [
+      '2:200 to 2:202 next to a caption',
+      Buffer.concat([
+        text(120, 'Caption'),
+        iptcDataset(2, 200, Buffer.from([0, 1])),
+        iptcDataset(2, 201, Buffer.from([0, 1])),
+        iptcDataset(2, 202, chunk),
+      ]),
+    ],
+  ];
+  for (const [label, iptc] of previews) {
+    it(`removes the IPTC preview ${label} and keeps the rest of the resource`, async () => {
+      const { written, removed } = await exported([named(0x0404, 'IPTC', iptc)]);
+
+      expect(written.includes(chunk)).toBe(false);
+      expect(removed).toContain('IPTC preview');
+      const kept = parseHeader(written).segments.find((s) => s.marker === 0xed)!;
+      expect(Buffer.from(kept.payload).includes(Buffer.from('\x04IPTC', 'latin1'))).toBe(true);
+      if (label.includes('caption')) expect(written.includes('Caption')).toBe(true);
+    });
+  }
+
+  it('flags an IPTC preview', async () => {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [
+      photoshopSegment([irbResource(0x0404, iptcDataset(2, 202, chunk))]),
+    ]);
+
+    expect(inspectJpegPreviews(jpeg).map((f) => f.kind)).toContain('iptc-preview');
+  });
+
+  it('removes the thumbnail from EXIF stored as a Photoshop resource', async () => {
+    const thumbnail = await encodeJpeg(syntheticPhoto(40, 30), { quality: 50 });
+    const tiff = exifSegment({ thumbnail, orientation: 6 }).payload.subarray(6);
+
+    const { written, removed } = await exported([irbResource(0x0422, tiff)]);
+
+    expect(written.includes(thumbnail.subarray(2, 40))).toBe(false);
+    expect(removed).toContain('EXIF thumbnail');
+  });
+
+  it('removes uncompressed thumbnail strips from EXIF stored as a Photoshop resource', async () => {
+    const { payload } = exifWithRawPreview({ where: 'ifd1', chunks: 1, type: 4 });
+
+    const { written } = await exported([irbResource(0x0422, Buffer.from(payload.subarray(6)))]);
+
+    expect(written.includes(rawPreviewChunk(0))).toBe(false);
+  });
+
+  it('keeps every other resource, name and IPTC dataset byte for byte', async () => {
+    const resources = [
+      irbResource(0x03ed, Buffer.alloc(16, 7)),
+      named(
+        0x0404,
+        'IPTC',
+        Buffer.concat([
+          text(120, 'Kept caption'),
+          extendedLength(2, 120, Buffer.from('Long caption', 'utf8')),
+          iptcDataset(2, 99, chunk),
+          iptcDataset(8, 10, chunk),
+        ]),
+      ),
+      named(0x0fa0, 'plug-in', chunk),
+      irbResource(0x0425, Buffer.alloc(16, 9)),
+    ];
+    const source = photoshopSegment(resources).payload;
+
+    const { written, removed } = await exported(resources);
+
+    expect(photoshopPayload(written)).toEqual(source);
+    expect(removed).toEqual([]);
+  });
+
+  it('keeps IPTC it cannot parse as it is', async () => {
+    const resources = [irbResource(0x0404, Buffer.concat([text(120, 'Caption'), chunk]))];
+
+    const { written } = await exported(resources);
+
+    expect(photoshopPayload(written)).toEqual(photoshopSegment(resources).payload);
+  });
+
+  it('leaves the segment out when only a thumbnail was in it', async () => {
+    const header = Buffer.alloc(28);
+    header.writeUInt32BE(1, 0);
+    const thumbnail = await encodeJpeg(syntheticPhoto(40, 30), { quality: 50 });
+
+    const { written, removed } = await exported([
+      irbResource(0x040c, Buffer.concat([header, thumbnail])),
+    ]);
+
+    expect(photoshopPayload(written)).toBeUndefined();
+    expect(removed).toContain('Photoshop thumbnail');
+  });
+
+  it('exports the usual IPTC fixture with its text intact and no finding', async () => {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [iptcSegment()]);
+    expect(inspectJpegPreviews(jpeg)).toEqual([]);
+
+    const result = await exportEdit({ sourcePath: await write(jpeg), op });
+    const written = await readFile(result.path);
+    expect(inspectJpegPreviews(written)).toEqual([]);
+    expect(result.removed).toEqual([]);
+    const tags = (await exiftool.read(result.path)) as Record<string, unknown>;
+    expect(String(tags.ObjectName)).toBe('Fixture object name');
+    expect(String(tags.Keywords)).toBe('fixture-keyword');
+    expect(String(tags['Caption-Abstract'])).toBe('Caption written for the mosaic tests');
+  });
 });
 
 describe('the source file and the target', () => {

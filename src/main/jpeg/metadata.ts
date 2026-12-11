@@ -212,6 +212,8 @@ const TYPE_SIZE: Record<number, number> = {
   13: 4,
 };
 
+const IFD_POINTER_TAGS = new Set([0x8769, 0x8825, 0xa005, 0x14a]);
+
 /**
  * Take the thumbnail and preview out of an EXIF block: IFD1 is unlinked and blanked together with
  * its image data, preview tags are deleted from every IFD, and any JPEG stream still inside the
@@ -242,6 +244,20 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
   const tables = new Map<number, Buffer>();
   const spans = new Map<number, number>();
   let unwalkable = 0;
+  const pointerArrays: Array<[at: number, size: number]> = [[0, 8]];
+
+  const pointerTargets = (entry: number): number[] => {
+    const type = u16(entry + 2);
+    const count = u32(entry + 4);
+    const unit = type === 3 ? 2 : type === 4 || type === 13 ? 4 : 0;
+    const size = unit * count;
+    const base = size <= 4 ? entry + 8 : u32(entry + 8);
+    if (unit === 0 || count === 0 || count > 64 || base + size > tiff.length) return [];
+    if (size > 4) pointerArrays.push([base, size]);
+    return Array.from({ length: count }, (_, i) =>
+      unit === 2 ? u16(base + i * 2) : u32(base + i * 4),
+    );
+  };
 
   const valueAt = (entry: number): number => {
     const type = u16(entry + 2);
@@ -306,12 +322,7 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     zeroImageChunks(entries, 0x144, 0x145);
     const next = u32(offset + 2 + count * 12);
     for (const e of entries) {
-      if (e.tag === 0x8769 || e.tag === 0x8825 || e.tag === 0xa005) walkIfd(u32(e.at + 8), false);
-      if (e.tag === 0x14a) {
-        const n = u32(e.at + 4);
-        const base = n * 4 <= 4 ? e.at + 8 : u32(e.at + 8);
-        for (let i = 0; i < Math.min(n, 16); i++) walkIfd(u32(base + i * 4), false);
-      }
+      if (IFD_POINTER_TAGS.has(e.tag)) for (const at of pointerTargets(e.at)) walkIfd(at, false);
     }
     for (const e of entries) {
       if (e.tag === 0x201 || e.tag === 0x202) removed.push('EXIF thumbnail');
@@ -365,9 +376,13 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
       at = end;
     }
   }
-  const intact = [...tables].every(([offset, table]) =>
-    table.equals(tiff.subarray(offset, offset + table.length)),
-  );
+  const intact =
+    [...tables].every(([offset, table]) =>
+      table.equals(tiff.subarray(offset, offset + table.length)),
+    ) &&
+    pointerArrays.every(([at, size]) =>
+      Buffer.from(original.subarray(at, at + size)).equals(tiff.subarray(at, at + size)),
+    );
   if (!intact) return { payload: Uint8Array.from(payload), removed: [] };
   return { payload: out, removed: [...new Set(removed)] };
 }

@@ -2,7 +2,13 @@
 // Copyright (C) 2026 Filip Kauffeldt
 import { readFile } from 'node:fs/promises';
 import { commentCarriesImage, hasBase64Image } from './embedded-images';
-import { canBeAttribute, escapeRegExp, googleImageProperties } from './xmp-names';
+import {
+  canBeAttribute,
+  escapeRegExp,
+  googleImageProperties,
+  joinExtendedXmp,
+  XMP_EXTENDED_HEADER,
+} from './xmp-names';
 
 // Ported from editing-experiment packages/export (GPL-3.0-or-later). It is an allowlist: only
 // JFIF without a thumbnail, ICC, clean EXIF, clean XMP, clean Photoshop IRB and the Adobe marker
@@ -109,6 +115,7 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
 
   let offset = 2;
   let terminated = false;
+  const extended: Uint8Array[] = [];
   while (offset < data.length) {
     if (data[offset] !== 0xff) {
       findings.push({ kind: 'malformed-jpeg', detail: `expected marker at offset ${offset}` });
@@ -147,6 +154,8 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
     offset += length;
 
     if (marker >= 0xe0 && marker <= 0xef) inspectAppSegment(marker, payload, findings);
+    if (marker === 0xe1 && latin1(payload, 0, XMP_EXTENDED_HEADER.length) === XMP_EXTENDED_HEADER)
+      extended.push(payload);
     if (marker === COM && commentCarriesImage(payload)) {
       findings.push({ kind: 'comment-embedded-image', detail: 'comment holds an image' });
     }
@@ -167,6 +176,8 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
       break;
     }
   }
+
+  if (extended.length > 0) inspectXmp(joinExtendedXmp(extended), findings);
 
   if (!terminated && findings.length === 0) {
     findings.push({ kind: 'malformed-jpeg', detail: 'no EOI marker' });

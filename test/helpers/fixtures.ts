@@ -354,6 +354,22 @@ export function customXmpSegment(options: CustomXmpOptions = {}): RawSegment {
   };
 }
 
+/** An extended XMP segment split into two at `at` bytes into its body, second chunk first. */
+export function splitExtendedXmp(segment: RawSegment, at: number): RawSegment[] {
+  const head = 'http://ns.adobe.com/xmp/extension/\0'.length + 32;
+  const body = segment.payload.subarray(head + 8);
+  const chunk = (from: number, to: number): RawSegment => {
+    const offsets = Buffer.alloc(8);
+    offsets.writeUInt32BE(body.length, 0);
+    offsets.writeUInt32BE(from, 4);
+    return {
+      marker: 0xe1,
+      payload: Buffer.concat([segment.payload.subarray(0, head), offsets, body.subarray(from, to)]),
+    };
+  };
+  return [chunk(at, body.length), chunk(0, at)];
+}
+
 /** The standard XMP segment that announces extended XMP, as Google Camera writes it. */
 export const googleStandardXmp = (extra: CustomXmpOptions = {}): RawSegment =>
   customXmpSegment({

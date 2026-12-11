@@ -21,6 +21,7 @@ import {
   encodeJpeg,
   exifSegment,
   googleStandardXmp,
+  splitExtendedXmp,
   iccSegments,
   iptcSegment,
   jfifSegment,
@@ -436,16 +437,36 @@ describe('XMP that embeds an image', () => {
     expect(out.includes(Buffer.from('http://ns.adobe.com/xmp/extension/'))).toBe(false);
     expect(out.includes(Buffer.from('HasExtendedXMP'))).toBe(false);
     expect(out.includes(Buffer.from('GImage:Mime="image/jpeg"'))).toBe(true);
-    expect(removed).toContain('extended XMP');
+    expect(removed).toContain('extended XMP with an embedded image');
     expect(inspectJpegPreviews(out)).toEqual([]);
   });
 
-  it('drops extended XMP even when nothing in it looks like a thumbnail', async () => {
-    const { out } = await scrubbed([
+  it('keeps extended XMP and the pointer to it as they are when it holds no image', async () => {
+    const segments = [
       googleStandardXmp(),
       customXmpSegment({ extended: true, attributes: 'xmp:Rating="3"' }),
-    ]);
-    expect(out.includes(Buffer.from('http://ns.adobe.com/xmp/extension/'))).toBe(false);
+    ];
+    const { source, out, removed } = await scrubbed(segments);
+    const app1 = (jpeg: Buffer): Buffer[] =>
+      parseHeader(jpeg)
+        .segments.filter((s) => s.marker === 0xe1)
+        .map((s) => Buffer.from(s.payload));
+    expect(app1(out)).toEqual(app1(source));
+    expect(removed).toEqual([]);
+  });
+
+  it('drops extended XMP whose image is split over two segments', async () => {
+    const extended = customXmpSegment({
+      extended: true,
+      attributes: `xmp:Anything="${originalBase64}"`,
+    });
+    const split = extended.payload.indexOf(Buffer.from(originalBase64.slice(0, 20))) + 100;
+    const segments = [googleStandardXmp(), ...splitExtendedXmp(extended, split - 75)];
+    const { source, out } = await scrubbed(segments);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(out.includes(Buffer.from('HasExtendedXMP'))).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
   });
 
   it('leaves no trace of the original in an export of a file with extended XMP', async () => {

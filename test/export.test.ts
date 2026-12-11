@@ -748,6 +748,14 @@ describe('Photoshop resources and IPTC', () => {
     expect(removed).toContain('EXIF thumbnail');
   });
 
+  it('removes uncompressed thumbnail strips from EXIF stored as a Photoshop resource', async () => {
+    const { payload } = exifWithRawPreview({ where: 'ifd1', chunks: 1, type: 4 });
+
+    const { written } = await exported([irbResource(0x0422, Buffer.from(payload.subarray(6)))]);
+
+    expect(written.includes(rawPreviewChunk(0))).toBe(false);
+  });
+
   it('keeps every other resource, name and IPTC dataset byte for byte', async () => {
     const resources = [
       irbResource(0x03ed, Buffer.alloc(16, 7)),

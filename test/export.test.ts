@@ -491,15 +491,15 @@ describe('an IFD1 the scrubber cannot walk', () => {
   const strips = [offsetsEntry(0x111), countsEntry(0x117)];
   const IFD1_COUNT_AT = 6 + 8 + (2 + 12 + 4);
 
-  const withIfd1Count = (count: number): Uint8Array => {
+  const withIfd1Count = (count: number, padding = 0): Uint8Array => {
     const { payload } = exifFromIfds([[orientation], strips], imageData);
-    const patched = Buffer.from(payload);
+    const patched = Buffer.concat([payload, Buffer.alloc(padding)]);
     patched.writeUInt16LE(count, IFD1_COUNT_AT);
     return patched;
   };
 
   it('is flagged when its entry count is above the limit', () => {
-    expectNoUnflaggedChunk(withIfd1Count(513));
+    expectNoUnflaggedChunk(withIfd1Count(513, 2 + 513 * 12 + 4));
   });
 
   it('is flagged when its table runs past the end of the block', () => {
@@ -525,7 +525,7 @@ describe('an IFD1 the scrubber cannot walk', () => {
   });
 });
 
-function seededRandom(seed: number): () => number {
+function seededFraction(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -541,8 +541,9 @@ function seededRandom(seed: number): () => number {
  * reference to them alone. A mutation that moved or hid a reference would orphan a chunk, which
  * nothing can detect, so only the fields the scrubber has to fail closed on are touched: the byte
  * counts entry (tag, type, count, array), the offsets entry's tag and type, and IFD1's entry
- * count. Lengths only take values that cover a whole chunk or are zero, so a chunk is either
- * zeroed whole or left with a tag for the preview check to find.
+ * count. Lengths only take values that cover at least a whole chunk or are zero, so a chunk is
+ * either zeroed whole or left with a tag for the preview check to find. Longer lengths run on
+ * into whatever follows the chunk, IFD tables included.
  */
 function mutateImageDataFields(source: Buffer, random: () => number): Buffer {
   const out = Buffer.from(source);
@@ -600,11 +601,18 @@ function mutateImageDataFields(source: Buffer, random: () => number): Buffer {
   if (countsArray !== undefined) {
     mutations.push(() => {
       const lengths =
-        width === 2 ? [0, CHUNK_LENGTH, 0xffff] : [0, CHUNK_LENGTH, 100000, 0xffffffff];
+        width === 2
+          ? [0, CHUNK_LENGTH, CHUNK_LENGTH + 40, CHUNK_LENGTH * 3, 0xffff]
+          : [0, CHUNK_LENGTH, CHUNK_LENGTH + 40, CHUNK_LENGTH * 3, 100000, 0xffffffff];
       const at = countsArray + width * Math.floor(random() * countsCount);
       if (width === 2) w16(at, pick(lengths));
       else w32(at, pick(lengths));
     });
+  }
+  if (countsArray === undefined && countsCount === 1) {
+    mutations.push(() =>
+      (width === 2 ? w16 : w32)(counts + 8, pick([0, CHUNK_LENGTH + 40, CHUNK_LENGTH * 3])),
+    );
   }
   if (ifd1At !== undefined) {
     const original = r16(ifd1At);
@@ -619,7 +627,7 @@ describe('scrubbing EXIF with damaged strip and tile fields', () => {
   const placements = rawPreviewPlacements.map(({ where, tiles }) => ({ where, tiles }));
 
   it('leaves no chunk bytes behind unless the preview check reports the block', () => {
-    const random = seededRandom(0x5eed);
+    const random = seededFraction(0x5eed);
     const outcomes = { clean: 0, flagged: 0 };
     for (let run = 0; run < 4000; run++) {
       const placement = placements[Math.floor(random() * placements.length)]!;
@@ -1307,5 +1315,153 @@ describe('JPEG comments that carry an image', () => {
     expect(keptComments(carrier)).toEqual([]);
     const result = scrubSegments(parseHeader(withSegments(base, [carrier])).segments);
     expect(result.removed).toEqual(['comment with an embedded image']);
+  });
+});
+
+describe('image data under a table that other image data overlaps', () => {
+  type Entry = [tag: number, type: number, count: number, value: number];
+  const C = CHUNK_LENGTH;
+
+  const block = (
+    size: number,
+    ifds: Array<{ at: number; entries: Entry[]; next: number; count?: number }>,
+    chunkAt: number,
+  ): Uint8Array => {
+    const tiff = Buffer.alloc(size);
+    tiff.write('II', 0, 'latin1');
+    tiff.writeUInt16LE(42, 2);
+    tiff.writeUInt32LE(8, 4);
+    for (const { at, entries, next, count } of ifds) {
+      tiff.writeUInt16LE(count ?? entries.length, at);
+      entries.forEach(([tag, type, n, value], i) => {
+        tiff.writeUInt16LE(tag, at + 2 + i * 12);
+        tiff.writeUInt16LE(type, at + 4 + i * 12);
+        tiff.writeUInt32LE(n, at + 6 + i * 12);
+        tiff.writeUInt32LE(value, at + 10 + i * 12);
+      });
+      if (count === undefined) tiff.writeUInt32LE(next, at + 2 + entries.length * 12);
+    }
+    rawPreviewChunk(0).copy(tiff, chunkAt);
+    return Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]);
+  };
+
+  it('is flagged when a strip covers the next IFD table', () => {
+    expectNoUnflaggedChunk(
+      block(
+        400,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x111, 4, 1, 38],
+              [0x117, 4, 1, 100],
+            ],
+            next: 38,
+          },
+          {
+            at: 38,
+            entries: [
+              [0x111, 4, 1, 300],
+              [0x117, 4, 1, C],
+            ],
+            next: 0,
+          },
+        ],
+        300,
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a later strip covers a table that kept a tag', () => {
+    expectNoUnflaggedChunk(
+      block(
+        300,
+        [
+          { at: 8, entries: [[0x111, 4, 1, 200]], next: 26 },
+          {
+            at: 26,
+            entries: [
+              [0x111, 4, 1, 8],
+              [0x117, 4, 1, 40],
+            ],
+            next: 0,
+          },
+        ],
+        200,
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a strip covers a table that cannot be walked', () => {
+    expectNoUnflaggedChunk(
+      block(
+        500,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x111, 4, 1, 296],
+              [0x117, 4, 1, 16],
+              [0x14a, 4, 1, 300],
+            ],
+            next: 0,
+          },
+          {
+            at: 300,
+            entries: [
+              [0x111, 4, 1, 420],
+              [0x117, 4, 1, C],
+            ],
+            next: 0,
+            count: 400,
+          },
+        ],
+        420,
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a JPEG marker in a kept entry runs over a kept strip tag', () => {
+    const payload = Buffer.from(
+      block(
+        300,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x9999, 7, 4, 0xffd8ff00],
+              [0x111, 4, 1, 200],
+            ],
+            next: 0,
+          },
+        ],
+        200,
+      ),
+    );
+    payload.writeUInt16BE(0xffd9, 6 + 8 + 2 + 24 + 4);
+    expectNoUnflaggedChunk(payload, 1);
+  });
+
+  it('is flagged when an IFD1 overlapping IFD0 shares its kept entry', () => {
+    expectNoUnflaggedChunk(
+      block(
+        300,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x9999, 4, 1, 0x10000],
+              [0x111, 4, 1, 200],
+            ],
+            next: 20,
+          },
+        ],
+        200,
+      ),
+      1,
+    );
   });
 });

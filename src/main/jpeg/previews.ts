@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Filip Kauffeldt
 import { readFile } from 'node:fs/promises';
 import { commentCarriesImage, hasBase64Image } from './embedded-images';
+import { isIptcPreview, parseIptc } from './iptc';
 import {
   canBeAttribute,
   escapeRegExp,
@@ -23,6 +24,7 @@ export type PreviewFindingKind =
   | 'exif-image-data'
   | 'exif-embedded-jpeg'
   | 'photoshop-thumbnail'
+  | 'iptc-preview'
   | 'xmp-thumbnail'
   | 'xmp-embedded-image'
   | 'comment-embedded-image'
@@ -568,9 +570,14 @@ function inspectPhotoshopIrbs(data: Uint8Array, findings: PreviewFinding[]): voi
         detail: `IRB resource 0x${resourceId.toString(16)}`,
       });
     }
+    const body = data.subarray(dataAt, dataAt + size);
     // XMP inside IRB can also carry a thumbnail.
-    if (resourceId === 0x0424) {
-      inspectXmp(data.subarray(dataAt, dataAt + size), findings);
+    if (resourceId === 0x0424) inspectXmp(body, findings);
+    if (resourceId === 0x0422 || resourceId === 0x0423) inspectTiff(body, findings);
+    if (resourceId === 0x0404) {
+      for (const { record, dataset } of parseIptc(body)?.filter(isIptcPreview) ?? []) {
+        findings.push({ kind: 'iptc-preview', detail: `IPTC dataset ${record}:${dataset}` });
+      }
     }
 
     offset = dataAt + size + (size % 2);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
 import { commentCarriesImage, hasBase64Image } from './embedded-images';
+import { isIptcPreview, parseIptc } from './iptc';
 import type { Segment } from './parse';
 import {
   canBeAttribute,
@@ -16,7 +17,8 @@ import {
  *
  * Kept: JFIF without thumbnail, EXIF (IFD1 thumbnail and preview tags removed, embedded JPEG
  * streams zeroed), XMP (thumbnail and embedded-image properties removed), ICC profile chunks
- * (untouched), Photoshop IRB with IPTC (thumbnail resources removed), Adobe marker, comments.
+ * (untouched), Photoshop resources (thumbnail resources and IPTC preview datasets removed, EXIF in
+ * them scrubbed as EXIF), Adobe marker, comments.
  * Extended XMP is kept as it is unless it holds an image; then it is dropped with its pointer.
  * Dropped: MPF and every other APPn segment, and anything after EOI, because none of
  * that can be shown to be free of a preview of the unretouched picture.
@@ -87,7 +89,7 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
       const scrubbed = scrubIrb(payload);
       if (scrubbed) {
         if (scrubbed.removed.length > 0) removed.push(...scrubbed.removed);
-        kept.push({ marker, payload: scrubbed.payload });
+        if (scrubbed.payload) kept.push({ marker, payload: scrubbed.payload });
       } else removed.push('unreadable Photoshop resources');
     } else if (marker === 0xee) {
       if (startsWith(payload, 'Adobe') && payload.length === 12) kept.push(segment);
@@ -146,8 +148,10 @@ export function scrubXmp(text: string): { text: string; removed: string[] } {
   return { text: withoutImages, removed };
 }
 
-/** Photoshop image resources: drop the thumbnails, scrub embedded XMP, keep IPTC verbatim. */
-function scrubIrb(payload: Uint8Array): { payload: Uint8Array; removed: string[] } | undefined {
+/** Photoshop image resources: drop the thumbnails, scrub embedded XMP, EXIF and IPTC previews. */
+function scrubIrb(
+  payload: Uint8Array,
+): { payload: Uint8Array | undefined; removed: string[] } | undefined {
   const header = 'Photoshop 3.0\0';
   if (!startsWith(payload, header)) return undefined;
   const out: Buffer[] = [Buffer.from(header, 'latin1')];
@@ -166,20 +170,28 @@ function scrubIrb(payload: Uint8Array): { payload: Uint8Array; removed: string[]
     const end = dataAt + size + (size % 2);
     if (dataAt + size > payload.length) return undefined;
     const data = payload.subarray(dataAt, dataAt + size);
+    const name = payload.subarray(at + 6, sizeAt);
+    const iptc = id === 0x0404 ? parseIptc(data) : undefined;
     if (id === 0x0409 || id === 0x040c) {
       removed.push('Photoshop thumbnail');
     } else if (id === 0x0424) {
       const scrubbed = scrubXmp(latin1(data));
       removed.push(...scrubbed.removed);
-      out.push(
-        resource(id, payload.subarray(at + 6, sizeAt), Buffer.from(scrubbed.text, 'latin1')),
-      );
+      out.push(resource(id, name, Buffer.from(scrubbed.text, 'latin1')));
+    } else if (id === 0x0422 || id === 0x0423) {
+      const exif = scrubExif(Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), data]));
+      removed.push(...exif.removed);
+      out.push(resource(id, name, Buffer.from(exif.payload.subarray(6))));
+    } else if (iptc?.some(isIptcPreview)) {
+      removed.push('IPTC preview');
+      const text = iptc.filter((d) => !isIptcPreview(d));
+      out.push(resource(id, name, Buffer.concat(text.map((d) => d.bytes))));
     } else {
       out.push(Buffer.from(payload.subarray(at, Math.min(end, payload.length))));
     }
     at = end;
   }
-  return { payload: Buffer.concat(out), removed };
+  return { payload: out.length > 1 ? Buffer.concat(out) : undefined, removed };
 }
 
 function resource(id: number, nameField: Uint8Array, data: Buffer): Buffer {

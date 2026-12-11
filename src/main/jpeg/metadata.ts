@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
+import { commentCarriesImage, hasBase64Image } from './embedded-images';
 import type { Segment } from './parse';
+import {
+  canBeAttribute,
+  escapeRegExp,
+  extendedXmpPointers,
+  googleImageProperties,
+  joinExtendedXmp,
+} from './xmp-names';
 
 /**
  * Metadata for the exported file: everything from the source that is not (or does not hold) a
  * thumbnail or preview, copied byte for byte; the rest is removed or blanked.
  *
  * Kept: JFIF without thumbnail, EXIF (IFD1 thumbnail and preview tags removed, embedded JPEG
- * streams zeroed), XMP (thumbnail properties removed), ICC profile chunks (untouched), Photoshop
- * IRB with IPTC (thumbnail resources removed), Adobe marker, comments.
- * Dropped: MPF and every other APPn segment, and anything after EOI, because none of that can be
- * shown to be free of a preview of the unretouched picture.
+ * streams zeroed), XMP (thumbnail and embedded-image properties removed), ICC profile chunks
+ * (untouched), Photoshop IRB with IPTC (thumbnail resources removed), Adobe marker, comments.
+ * Extended XMP is kept as it is unless it holds an image; then it is dropped with its pointer.
+ * Dropped: MPF and every other APPn segment, and anything after EOI, because none of
+ * that can be shown to be free of a preview of the unretouched picture.
  */
 export interface ScrubResult {
   segments: Segment[];
@@ -25,15 +34,19 @@ const startsWith = (b: Uint8Array, text: string): boolean => latin1(b, 0, text.l
 export function scrubSegments(segments: readonly Segment[]): ScrubResult {
   const kept: Segment[] = [];
   const removed: string[] = [];
-  // Extended XMP is split over several segments; decide for all of them together.
+  // Extended XMP is one document split over several segments, checked by a digest; keep it whole
+  // or drop it whole.
   const extended = segments.filter((s) => s.marker === 0xe1 && startsWith(s.payload, XMP_EXT));
-  const extendedHasThumbnail =
+  const dropExtended =
     extended.length > 0 &&
-    /g\/img\/|GImg:image|:Thumbnails/i.test(extended.map((s) => latin1(s.payload)).join(''));
+    scrubXmp(latin1(joinExtendedXmp(extended.map((s) => s.payload)))).removed.length > 0;
 
   for (const segment of segments) {
     const { marker, payload } = segment;
-    if (marker === 0xfe || (marker >= 0xdb && marker <= 0xdb)) {
+    if (marker === 0xfe) {
+      if (commentCarriesImage(payload)) removed.push('comment with an embedded image');
+      else kept.push(segment);
+    } else if (marker === 0xdb) {
       kept.push(segment);
     } else if (marker === 0xe0) {
       if (startsWith(payload, 'JFIF\0') && payload.length >= 14) {
@@ -52,18 +65,20 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
         const head = XMP_STD.length + 1;
         const text = latin1(payload, head);
         const scrubbed = scrubXmp(text);
-        if (scrubbed !== text) removed.push('XMP thumbnail');
+        removed.push(...scrubbed.removed);
+        const clean = dropExtended
+          ? extendedXmpPointers(scrubbed.text).reduce(removeProperty, scrubbed.text)
+          : scrubbed.text;
         kept.push({
           marker,
           payload: Buffer.concat([
             Buffer.from(payload.subarray(0, head)),
-            Buffer.from(scrubbed, 'latin1'),
+            Buffer.from(clean, 'latin1'),
           ]),
         });
       } else if (startsWith(payload, XMP_EXT)) {
-        if (extendedHasThumbnail) {
-          if (extended[0] === segment) removed.push('extended XMP (held a thumbnail)');
-        } else kept.push(segment);
+        if (!dropExtended) kept.push(segment);
+        else if (extended[0] === segment) removed.push('extended XMP with an embedded image');
       } else removed.push('unknown APP1');
     } else if (marker === 0xe2) {
       if (startsWith(payload, 'ICC_PROFILE\0')) kept.push(segment);
@@ -87,13 +102,48 @@ export function scrubSegments(segments: readonly Segment[]): ScrubResult {
 const XMP_STD = 'http://ns.adobe.com/xap/1.0/';
 const XMP_EXT = 'http://ns.adobe.com/xmp/extension/';
 
-/** Remove XMP thumbnail properties and the namespace that declares them. */
-export function scrubXmp(text: string): string {
+function removeProperty(text: string, name: string): string {
+  const escaped = escapeRegExp(name);
+  const withoutElements = text.replace(
+    new RegExp(`<${escaped}(?:\\s[^>]*?)?(?:/>|>[\\s\\S]*?</${escaped}\\s*>)`, 'gi'),
+    '',
+  );
+  return canBeAttribute(name)
+    ? withoutElements.replace(new RegExp(`\\s${escaped}\\s*=\\s*(?:"[^"]*"|'[^']*')`, 'gi'), '')
+    : withoutElements;
+}
+
+const ATTRIBUTE = /\s[\w:.-]+\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const TEXT_ELEMENT = /<([\w:.-]+)(?:\s[^<>]*)?>([^<]*)<\/\1\s*>/g;
+
+/** Remove every attribute and element whose value is a base64 image, whatever it is named. */
+function removeBase64Images(text: string): string {
+  if (!hasBase64Image(text)) return text;
   return text
+    .replace(ATTRIBUTE, (whole, double?: string, single?: string) =>
+      hasBase64Image(double ?? single ?? '') ? '' : whole,
+    )
+    .replace(TEXT_ELEMENT, (whole, _name: string, content: string) =>
+      hasBase64Image(content) ? '' : whole,
+    );
+}
+
+/**
+ * Remove the XMP thumbnail properties and the namespace that declares them, the properties that
+ * embed the original picture or its depth map, and any property that holds a base64 image.
+ */
+export function scrubXmp(text: string): { text: string; removed: string[] } {
+  const removed: string[] = [];
+  const result = text
     .replace(/<(\w+):Thumbnails\b[^>]*>[\s\S]*?<\/\1:Thumbnails>/gi, '')
     .replace(/<(xmpGImg|xapGImg|xmpTNG|xmpTng):(\w+)\b[^>]*>[\s\S]*?<\/\1:\2>/g, '')
     .replace(/\s(xmpGImg|xapGImg|xmpTNG|xmpTng):\w+="[^"]*"/g, '')
     .replace(/\sxmlns:(xmpGImg|xapGImg|xmpTNG|xmpTng)="[^"]*"/g, '');
+  if (result !== text) removed.push('XMP thumbnail');
+  const withImages = googleImageProperties(result).reduce(removeProperty, result);
+  const withoutImages = removeBase64Images(withImages);
+  if (withoutImages !== result) removed.push('XMP embedded image');
+  return { text: withoutImages, removed };
 }
 
 /** Photoshop image resources: drop the thumbnails, scrub embedded XMP, keep IPTC verbatim. */
@@ -119,9 +169,11 @@ function scrubIrb(payload: Uint8Array): { payload: Uint8Array; removed: string[]
     if (id === 0x0409 || id === 0x040c) {
       removed.push('Photoshop thumbnail');
     } else if (id === 0x0424) {
-      const scrubbed = Buffer.from(scrubXmp(latin1(data)), 'latin1');
-      if (scrubbed.length !== data.length) removed.push('XMP thumbnail');
-      out.push(resource(id, payload.subarray(at + 6, sizeAt), scrubbed));
+      const scrubbed = scrubXmp(latin1(data));
+      removed.push(...scrubbed.removed);
+      out.push(
+        resource(id, payload.subarray(at + 6, sizeAt), Buffer.from(scrubbed.text, 'latin1')),
+      );
     } else {
       out.push(Buffer.from(payload.subarray(at, Math.min(end, payload.length))));
     }

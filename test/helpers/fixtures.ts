@@ -312,6 +312,72 @@ export function xmpSegment(options: { thumbnail?: Buffer } = {}): RawSegment {
   };
 }
 
+export const GOOGLE_IMAGE_NS = 'http://ns.google.com/photos/1.0/image/';
+export const GOOGLE_DEPTH_NS = 'http://ns.google.com/photos/1.0/depthmap/';
+
+export interface CustomXmpOptions {
+  /** Extra namespace declarations on the description, e.g. `xmlns:p="..."`. */
+  namespaces?: string;
+  /** Attributes of the description. */
+  attributes?: string;
+  /** Child elements of the description. */
+  children?: string;
+  /** Written as extended XMP (`GUID` is the 32 hex digits the standard XMP points to). */
+  extended?: boolean;
+}
+
+export const XMP_GUID = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
+
+/** An XMP segment whose description carries the given attributes and children. */
+export function customXmpSegment(options: CustomXmpOptions = {}): RawSegment {
+  const packet = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" ${options.namespaces ?? ''} ${options.attributes ?? ''}>${options.children ?? ''}</rdf:Description></rdf:RDF></x:xmpmeta>`;
+  if (!options.extended) {
+    return {
+      marker: 0xe1,
+      payload: Buffer.concat([
+        Buffer.from('http://ns.adobe.com/xap/1.0/\0', 'latin1'),
+        Buffer.from(packet, 'utf8'),
+      ]),
+    };
+  }
+  const body = Buffer.from(packet, 'utf8');
+  const offsets = Buffer.alloc(8);
+  offsets.writeUInt32BE(body.length, 0);
+  return {
+    marker: 0xe1,
+    payload: Buffer.concat([
+      Buffer.from('http://ns.adobe.com/xmp/extension/\0', 'latin1'),
+      Buffer.from(XMP_GUID, 'latin1'),
+      offsets,
+      body,
+    ]),
+  };
+}
+
+/** An extended XMP segment split into two at `at` bytes into its body, second chunk first. */
+export function splitExtendedXmp(segment: RawSegment, at: number): RawSegment[] {
+  const head = 'http://ns.adobe.com/xmp/extension/\0'.length + 32;
+  const body = segment.payload.subarray(head + 8);
+  const chunk = (from: number, to: number): RawSegment => {
+    const offsets = Buffer.alloc(8);
+    offsets.writeUInt32BE(body.length, 0);
+    offsets.writeUInt32BE(from, 4);
+    return {
+      marker: 0xe1,
+      payload: Buffer.concat([segment.payload.subarray(0, head), offsets, body.subarray(from, to)]),
+    };
+  };
+  return [chunk(at, body.length), chunk(0, at)];
+}
+
+/** The standard XMP segment that announces extended XMP, as Google Camera writes it. */
+export const googleStandardXmp = (extra: CustomXmpOptions = {}): RawSegment =>
+  customXmpSegment({
+    ...extra,
+    namespaces: `xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmlns:GImage="${GOOGLE_IMAGE_NS}" ${extra.namespaces ?? ''}`,
+    attributes: `xmpNote:HasExtendedXMP="${XMP_GUID}" GImage:Mime="image/jpeg" ${extra.attributes ?? ''}`,
+  });
+
 export const mpfSegment = (): RawSegment => ({
   marker: 0xe2,
   payload: Buffer.concat([Buffer.from('MPF\0', 'latin1'), Buffer.alloc(60, 1)]),

@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Filip Kauffeldt
 import { readFile } from 'node:fs/promises';
+import { commentCarriesImage, hasBase64Image } from './embedded-images';
+import {
+  canBeAttribute,
+  escapeRegExp,
+  googleImageProperties,
+  joinExtendedXmp,
+  XMP_EXTENDED_HEADER,
+} from './xmp-names';
 
 // Ported from editing-experiment packages/export (GPL-3.0-or-later). It is an allowlist: only
 // JFIF without a thumbnail, ICC, clean EXIF, clean XMP, clean Photoshop IRB and the Adobe marker
@@ -15,6 +23,8 @@ export type PreviewFindingKind =
   | 'exif-embedded-jpeg'
   | 'photoshop-thumbnail'
   | 'xmp-thumbnail'
+  | 'xmp-embedded-image'
+  | 'comment-embedded-image'
   | 'jfif-thumbnail'
   | 'unexpected-app'
   | 'unexpected-app0'
@@ -48,6 +58,7 @@ export class EmbeddedPreviewError extends Error {
 const SOI = 0xffd8;
 const EOI = 0xd9;
 const SOS = 0xda;
+const COM = 0xfe;
 
 const EXIF_HEADER = Buffer.from('Exif\0\0', 'latin1');
 const XMP_STANDARD = 'http://ns.adobe.com/xap/1.0/';
@@ -104,6 +115,7 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
 
   let offset = 2;
   let terminated = false;
+  const extended: Uint8Array[] = [];
   while (offset < data.length) {
     if (data[offset] !== 0xff) {
       findings.push({ kind: 'malformed-jpeg', detail: `expected marker at offset ${offset}` });
@@ -142,6 +154,11 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
     offset += length;
 
     if (marker >= 0xe0 && marker <= 0xef) inspectAppSegment(marker, payload, findings);
+    if (marker === 0xe1 && latin1(payload, 0, XMP_EXTENDED_HEADER.length) === XMP_EXTENDED_HEADER)
+      extended.push(payload);
+    if (marker === COM && commentCarriesImage(payload)) {
+      findings.push({ kind: 'comment-embedded-image', detail: 'comment holds an image' });
+    }
 
     if (marker === SOS) {
       const eoi = findEoi(data, offset);
@@ -159,6 +176,8 @@ export function inspectJpegPreviews(data: Uint8Array): PreviewFinding[] {
       break;
     }
   }
+
+  if (extended.length > 0) inspectXmp(joinExtendedXmp(extended), findings);
 
   if (!terminated && findings.length === 0) {
     findings.push({ kind: 'malformed-jpeg', detail: 'no EOI marker' });
@@ -573,6 +592,15 @@ function inspectXmp(body: Uint8Array, findings: PreviewFinding[]): void {
     }
     if (/:thumbnails[\s>]/i.test(text)) {
       findings.push({ kind: 'xmp-thumbnail', detail: 'Thumbnails property' });
+    }
+    for (const property of googleImageProperties(text)) {
+      const opening = canBeAttribute(property) ? '[<\\s]' : '<';
+      if (new RegExp(`${opening}${escapeRegExp(property)}(?=[\\s=/>])`, 'i').test(text)) {
+        findings.push({ kind: 'xmp-embedded-image', detail: property });
+      }
+    }
+    if (hasBase64Image(text)) {
+      findings.push({ kind: 'xmp-embedded-image', detail: 'base64 data' });
     }
   }
 }

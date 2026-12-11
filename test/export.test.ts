@@ -1,18 +1,27 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { ExifTool } from 'exiftool-vendored';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportEdit, ExportFailure } from '../src/main/export-photo';
+import { hasBase64Image } from '../src/main/jpeg/embedded-images';
 import { iccProfile, parseHeader } from '../src/main/jpeg/parse';
+import { scrubSegments, scrubXmp } from '../src/main/jpeg/metadata';
 import { inspectJpegPreviews } from '../src/main/jpeg/previews';
 import { rasterizeRectPixels } from '../src/shared/mask';
 import type { MosaicOp } from '../src/shared/types';
 import {
+  GOOGLE_DEPTH_NS,
+  GOOGLE_IMAGE_NS,
   adobeRgbProfile,
+  customXmpSegment,
   decodeRaw,
   encodeJpeg,
   exifSegment,
+  googleStandardXmp,
+  splitExtendedXmp,
   iccSegments,
   iptcSegment,
   jfifSegment,
@@ -372,5 +381,543 @@ describe('the source file and the target', () => {
     } finally {
       await chmod(folder, 0o755);
     }
+  });
+});
+
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+
+describe('XMP that embeds an image', () => {
+  const GDEPTH = `xmlns:GDepth="${GOOGLE_DEPTH_NS}"`;
+  let original: Buffer;
+  let originalBase64: string;
+  let depthBase64: string;
+  beforeAll(async () => {
+    original = await encodeJpeg(syntheticPhoto(160, 120), { quality: 80 });
+    originalBase64 = original.toString('base64');
+    depthBase64 = (await encodeJpeg(syntheticPhoto(80, 60), { quality: 60 })).toString('base64');
+  });
+
+  async function scrubbed(
+    segments: RawSegment[],
+  ): Promise<{ source: Buffer; out: Buffer; removed: string[] }> {
+    const base = await encodeJpeg(syntheticPhoto(64, 48));
+    const source = withSegments(base, segments);
+    const result = scrubSegments(parseHeader(source).segments);
+    const out = withSegments(
+      base,
+      result.segments.map((s) => ({ marker: s.marker, payload: Buffer.from(s.payload) })),
+    );
+    return { source, out, removed: result.removed };
+  }
+
+  const holds = (data: Buffer, base64: string): boolean =>
+    data.includes(Buffer.from(base64.slice(100, 300), 'latin1'));
+
+  it('drops extended XMP carrying GImage:Data, and the pointer to it', async () => {
+    const segments = [
+      googleStandardXmp(),
+      customXmpSegment({
+        extended: true,
+        namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}"`,
+        attributes: `GImage:Data="${originalBase64}"`,
+      }),
+    ];
+    const { source, out, removed } = await scrubbed(segments);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(out.includes(Buffer.from('http://ns.adobe.com/xmp/extension/'))).toBe(false);
+    expect(out.includes(Buffer.from('HasExtendedXMP'))).toBe(false);
+    expect(out.includes(Buffer.from('GImage:Mime="image/jpeg"'))).toBe(true);
+    expect(removed).toContain('extended XMP with an embedded image');
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('keeps extended XMP and the pointer to it as they are when it holds no image', async () => {
+    const segments = [
+      googleStandardXmp(),
+      customXmpSegment({ extended: true, attributes: 'xmp:Rating="3"' }),
+    ];
+    const { source, out, removed } = await scrubbed(segments);
+    const app1 = (jpeg: Buffer): Buffer[] =>
+      parseHeader(jpeg)
+        .segments.filter((s) => s.marker === 0xe1)
+        .map((s) => Buffer.from(s.payload));
+    expect(app1(out)).toEqual(app1(source));
+    expect(removed).toEqual([]);
+  });
+
+  it('drops extended XMP whose image is split over two segments', async () => {
+    const extended = customXmpSegment({
+      extended: true,
+      attributes: `xmp:Anything="${originalBase64}"`,
+    });
+    const split = extended.payload.indexOf(Buffer.from(originalBase64.slice(0, 20))) + 100;
+    const segments = [googleStandardXmp(), ...splitExtendedXmp(extended, split - 75)];
+    const { source, out } = await scrubbed(segments);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(out.includes(Buffer.from('HasExtendedXMP'))).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('leaves no trace of the original in an export of a file with extended XMP', async () => {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [
+      googleStandardXmp(),
+      customXmpSegment({
+        extended: true,
+        namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}" ${GDEPTH}`,
+        attributes: `GImage:Data="${originalBase64}" GDepth:Data="${depthBase64}"`,
+      }),
+    ]);
+    const result = await exportEdit({ sourcePath: await write(jpeg), op });
+    const written = await readFile(result.path);
+    expect(holds(written, originalBase64)).toBe(false);
+    expect(holds(written, depthBase64)).toBe(false);
+    expect(inspectJpegPreviews(written)).toEqual([]);
+  });
+
+  const forms = {
+    'GImage:Data attribute': {
+      base64: () => originalBase64,
+      namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}"`,
+      attributes: () => `GImage:Data="${originalBase64}"`,
+      children: '',
+    },
+    'GImage:Data element': {
+      base64: () => originalBase64,
+      namespaces: `xmlns:GImage="${GOOGLE_IMAGE_NS}"`,
+      attributes: () => '',
+      children: () => `<GImage:Data>${originalBase64}</GImage:Data>`,
+    },
+    'GDepth:Data attribute': {
+      base64: () => depthBase64,
+      namespaces: GDEPTH,
+      attributes: () => `GDepth:Data="${depthBase64}" GDepth:Confidence="${depthBase64}"`,
+      children: '',
+    },
+    'GDepth:Data element': {
+      base64: () => depthBase64,
+      namespaces: GDEPTH,
+      attributes: () => '',
+      children: () =>
+        `<GDepth:Data>${depthBase64}</GDepth:Data><GDepth:Confidence>${depthBase64}</GDepth:Confidence>`,
+    },
+  };
+  for (const [name, form] of Object.entries(forms)) {
+    it(`removes ${name} from standard XMP and keeps the rest`, async () => {
+      const segment = customXmpSegment({
+        namespaces: `xmlns:xmp="http://ns.adobe.com/xap/1.0/" ${form.namespaces}`,
+        attributes: `xmp:Rating="4" ${typeof form.attributes === 'function' ? form.attributes() : ''}`,
+        children: `<xmp:Label>Blue</xmp:Label>${typeof form.children === 'function' ? form.children() : ''}`,
+      });
+      const { source, out, removed } = await scrubbed([segment]);
+      expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+      expect(holds(out, form.base64())).toBe(false);
+      expect(out.includes(Buffer.from('xmp:Rating="4"'))).toBe(true);
+      expect(out.includes(Buffer.from('<xmp:Label>Blue</xmp:Label>'))).toBe(true);
+      expect(removed).toContain('XMP embedded image');
+      expect(inspectJpegPreviews(out)).toEqual([]);
+    });
+  }
+
+  const photoshopXmp = (xmp: string): RawSegment => {
+    const body = Buffer.from(xmp);
+    const head = Buffer.alloc(12);
+    head.write('8BIM', 0, 'latin1');
+    head.writeUInt16BE(0x0424, 4);
+    head.writeUInt32BE(body.length, 8);
+    return {
+      marker: 0xed,
+      payload: Buffer.concat([
+        Buffer.from('Photoshop 3.0\0', 'latin1'),
+        head,
+        body,
+        Buffer.alloc(body.length % 2),
+      ]),
+    };
+  };
+
+  it('removes the properties from XMP inside Photoshop resources', async () => {
+    const irb = photoshopXmp(
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:GImage="${GOOGLE_IMAGE_NS}" GImage:Data="${originalBase64}"/></rdf:RDF></x:xmpmeta>`,
+    );
+    const { source, out } = await scrubbed([irb]);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('removes the properties under any prefix bound to the Google namespaces', async () => {
+    const segment = customXmpSegment({
+      namespaces: `xmlns:pic="${GOOGLE_IMAGE_NS}" xmlns:dm="${GOOGLE_DEPTH_NS}"`,
+      attributes: `pic:Data="${originalBase64}"`,
+      children: `<dm:Data>${depthBase64}</dm:Data>`,
+    });
+    const { source, out } = await scrubbed([segment]);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(holds(out, depthBase64)).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('flags Google image properties that are still there, whatever the prefix', async () => {
+    const base = await encodeJpeg(syntheticPhoto(64, 48));
+    for (const [namespaces, attributes] of [
+      [`xmlns:pic="${GOOGLE_IMAGE_NS}"`, 'pic:Data="QUJD"'],
+      [`xmlns:dm="${GOOGLE_DEPTH_NS}"`, 'dm:Confidence="QUJD"'],
+      ['', 'GDepth:Data="QUJD"'],
+    ] as const) {
+      const jpeg = withSegments(base, [customXmpSegment({ namespaces, attributes })]);
+      expect(
+        inspectJpegPreviews(jpeg).map((f) => f.kind),
+        attributes,
+      ).toContain('xmp-embedded-image');
+    }
+  });
+
+  const vendorBlob = (value: string): Parameters<typeof customXmpSegment>[0] => ({
+    namespaces: 'xmlns:vendor="http://example.com/vendor/"',
+    children: `<vendor:Blob>${value}</vendor:Blob>`,
+  });
+
+  const inspected = async (segment: RawSegment): Promise<string[]> =>
+    inspectJpegPreviews(withSegments(await encodeJpeg(syntheticPhoto(64, 48)), [segment])).map(
+      (f) => f.kind,
+    );
+
+  const signed = (signature: Buffer, length = 600): string =>
+    Buffer.concat([signature, randomBytes(length)]).toString('base64');
+
+  it('flags a JPEG run under a name it does not know, wrapped in lines or not', async () => {
+    const urlSafe = originalBase64.replace(/\+/g, '-').replace(/\//g, '_');
+    const wrapped = originalBase64.replace(/.{76}/g, '$&&#xA;');
+    for (const value of [
+      originalBase64,
+      urlSafe,
+      wrapped,
+      originalBase64.replace(/.{64}/g, '$&\r\n'),
+      originalBase64.replace(/.{64}/g, '$&\n    '),
+    ]) {
+      expect(await inspected(customXmpSegment(vendorBlob(value)))).toContain('xmp-embedded-image');
+    }
+  });
+
+  it('flags PNG, GIF, WebP, HEIC and TIFF runs under a name it does not know', async () => {
+    const riff = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 ')]);
+    const heic = Buffer.concat([Buffer.alloc(4, 0x1c), Buffer.from('ftypheic')]);
+    for (const signature of [
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('GIF89a'),
+      riff,
+      heic,
+      Buffer.from('II*\0'),
+      Buffer.from('MM\0*'),
+    ]) {
+      const value = signed(signature);
+      expect(await inspected(customXmpSegment(vendorBlob(value))), value.slice(0, 16)).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags an image data URI, as an attribute and as an element', async () => {
+    const uri = `data:image/jpeg;base64,${originalBase64}`;
+    const namespaces = 'xmlns:vendor="http://example.com/vendor/"';
+    expect(
+      await inspected(customXmpSegment({ namespaces, attributes: `vendor:Src="${uri}"` })),
+    ).toContain('xmp-embedded-image');
+    expect(
+      await inspected(
+        customXmpSegment({ namespaces, children: `<vendor:Src>${uri}</vendor:Src>` }),
+      ),
+    ).toContain('xmp-embedded-image');
+  });
+
+  it('flags a JPEG behind a prefix of 1 to 16 bytes or an EXIF header, under a name it does not know', async () => {
+    const exifHeader = Buffer.from('Exif\0\0II*\0\x08\0\0\0', 'latin1');
+    const prefixes = [
+      exifHeader,
+      ...Array.from({ length: 16 }, (_, i) => Buffer.alloc(i + 1, 0x5a)),
+    ];
+    for (const prefix of prefixes) {
+      const value = Buffer.concat([prefix, original]).toString('base64');
+      expect(await inspected(customXmpSegment(vendorBlob(value))), `${prefix.length}`).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags a base64 run that starts out of step with the encoding', async () => {
+    for (const lead of ['x', 'xy', 'xyz', 'xyzw', 'jpeg-', 'image_']) {
+      expect(await inspected(customXmpSegment(vendorBlob(lead + originalBase64))), lead).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags an 8 by 8 JPEG', async () => {
+    const tiny = (await encodeJpeg(syntheticPhoto(8, 8))).toString('base64');
+    expect(tiny.length).toBeGreaterThan(256);
+    expect(await inspected(customXmpSegment(vendorBlob(tiny)))).toContain('xmp-embedded-image');
+  });
+
+  it('flags a run of 256 characters and lets 255 through', async () => {
+    expect(await inspected(customXmpSegment(vendorBlob(originalBase64.slice(0, 255))))).toEqual([]);
+    expect(await inspected(customXmpSegment(vendorBlob(originalBase64.slice(0, 256))))).toContain(
+      'xmp-embedded-image',
+    );
+  });
+
+  it('flags runs wrapped at any line width', async () => {
+    for (const width of [20, 60, 100, 500]) {
+      const wrapped = originalBase64.replace(new RegExp(`.{${width}}`, 'g'), '$&\n');
+      expect(await inspected(customXmpSegment(vendorBlob(wrapped))), `${width}`).toContain(
+        'xmp-embedded-image',
+      );
+    }
+  });
+
+  it('flags no seeded random bytes of 1 to 3 KB, and no deflated darktable parameters', () => {
+    const next = seededRandom(0x5eed);
+    const bytes = (length: number): Buffer =>
+      Buffer.from(Array.from({ length }, () => next() & 0xff));
+    let flagged = 0;
+    for (let i = 0; i < 2000; i++) {
+      if (hasBase64Image(bytes(1024 + (next() % 2048)).toString('base64'))) flagged++;
+    }
+    expect(flagged).toBe(0);
+    for (let i = 0; i < 200; i++) {
+      const params = `gz12${deflateSync(bytes(1500)).toString('base64')}`.slice(0, 2000);
+      expect(hasBase64Image(params)).toBe(false);
+    }
+  });
+
+  const exported = async (segment: RawSegment): Promise<Buffer> => {
+    const source = withSegments(await encodeJpeg(syntheticPhoto(W, H)), [segment]);
+    const result = await exportEdit({ sourcePath: await write(source), op });
+    return readFile(result.path);
+  };
+
+  const exifPrefixed = (): string =>
+    Buffer.concat([Buffer.from('Exif\0\0II*\0\x08\0\0\0', 'latin1'), original]).toString('base64');
+
+  it('exports a photo whose unknown property holds a prefixed JPEG, without the JPEG', async () => {
+    const value = exifPrefixed();
+    const neighbours = 'vendor:Rating="4"';
+    for (const segment of [
+      customXmpSegment({
+        ...vendorBlob(value),
+        attributes: `${neighbours} vendor:Blob="${value}"`,
+      }),
+      customXmpSegment({
+        ...vendorBlob(value),
+        attributes: neighbours,
+        children: `<vendor:Blob>${value}</vendor:Blob><vendor:Note>kept</vendor:Note>`,
+      }),
+    ]) {
+      const { out, removed } = await scrubbed([segment]);
+      expect(removed).toContain('XMP embedded image');
+      expect(holds(out, value)).toBe(false);
+      expect(out.includes(Buffer.from(neighbours))).toBe(true);
+      expect(inspectJpegPreviews(out)).toEqual([]);
+      expect(holds(await exported(segment), value)).toBe(false);
+    }
+  });
+
+  it('removes a base64 image from any attribute or element, wrapped or misaligned', async () => {
+    const values = [
+      originalBase64.replace(/.{60}/g, '$&\n'),
+      originalBase64.replace(/.{76}/g, '$&&#xA;'),
+      `jpeg-${originalBase64}`,
+      `data:image/jpeg;base64,${originalBase64}`,
+    ];
+    for (const value of values) {
+      for (const segment of [
+        customXmpSegment({ ...vendorBlob(''), attributes: `vendor:Src='${value}'` }),
+        customXmpSegment(vendorBlob(value)),
+      ]) {
+        const { out, removed } = await scrubbed([segment]);
+        expect(removed).toContain('XMP embedded image');
+        expect(holds(out, originalBase64)).toBe(false);
+        expect(inspectJpegPreviews(out)).toEqual([]);
+      }
+    }
+  });
+
+  it('removes a base64 image from XMP inside Photoshop resources', async () => {
+    const value = exifPrefixed();
+    const irb = photoshopXmp(
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:vendor="http://example.com/vendor/" vendor:Blob="${value}"/></rdf:RDF></x:xmpmeta>`,
+    );
+    const { out, removed } = await scrubbed([irb]);
+    expect(removed).toContain('XMP embedded image');
+    expect(holds(out, value)).toBe(false);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('scrubs 64 KB of hostile XMP in well under a second', async () => {
+    const shapes = [
+      ' a="'.repeat(16000),
+      "<a>x</a b='".repeat(5000),
+      '<a>'.repeat(20000),
+      ` a="${'A'.repeat(255)}"`.repeat(250),
+      `<a>${'A'.repeat(60000)}`,
+      ' '.repeat(65000) + 'a="',
+    ];
+    for (const shape of shapes) {
+      const text = `<x:xmpmeta>${shape.slice(0, 64 * 1024)}`;
+      const started = performance.now();
+      scrubXmp(text);
+      expect(performance.now() - started, shape.slice(0, 12)).toBeLessThan(1000);
+    }
+  });
+
+  it('lets darktable history parameters and long hex through, byte for byte', async () => {
+    const next = seededRandom(0xda7a);
+    const noise = (length: number): Buffer =>
+      Buffer.from(Array.from({ length }, () => next() & 0xff));
+    const params = `gz12${deflateSync(noise(1500)).toString('base64')}`.slice(0, 2000);
+    const hex = noise(1000).toString('hex');
+    const segment = customXmpSegment({
+      namespaces: 'xmlns:darktable="http://darktable.sf.net/"',
+      attributes: `darktable:history_end="1" darktable:digest="${hex}"`,
+      children: `<darktable:history><rdf:Seq><rdf:li darktable:operation="exposure" darktable:params="${params}" darktable:blendop_params="${params}"/></rdf:Seq></darktable:history>`,
+    });
+    const { source, out } = await scrubbed([segment]);
+    expect(inspectJpegPreviews(source)).toEqual([]);
+    expect(out.includes(segment.payload)).toBe(true);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('removes the properties when a Google namespace is the default namespace', async () => {
+    const segment = customXmpSegment({
+      namespaces: `xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns="${GOOGLE_IMAGE_NS}"`,
+      attributes: 'xmp:Rating="4"',
+      children: `<Mime>image/jpeg</Mime><Data>${originalBase64}</Data>`,
+    });
+    const depth = customXmpSegment({
+      namespaces: `xmlns="${GOOGLE_DEPTH_NS}"`,
+      children: `<Data>${depthBase64}</Data><Confidence>${depthBase64}</Confidence>`,
+    });
+    const { source, out } = await scrubbed([segment, depth]);
+    expect(inspectJpegPreviews(source).map((f) => f.kind)).toContain('xmp-embedded-image');
+    expect(holds(out, originalBase64)).toBe(false);
+    expect(holds(out, depthBase64)).toBe(false);
+    expect(out.includes(Buffer.from('<Mime>image/jpeg</Mime>'))).toBe(true);
+    expect(out.includes(Buffer.from('xmp:Rating="4"'))).toBe(true);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+
+  it('does not flag ordinary XMP, long text or base64 that is not an image', async () => {
+    const prose = 'A long caption with many ordinary words in it. '.repeat(60);
+    const digest = randomBytes(600).toString('base64');
+    const shortImage = originalBase64.slice(0, 200);
+    expect(
+      await inspected(
+        customXmpSegment({
+          namespaces: 'xmlns:vendor="http://example.com/vendor/"',
+          attributes: `vendor:Digest="${digest}" vendor:Thumb="${shortImage}"`,
+          children: `<vendor:Caption>${prose}</vendor:Caption><vendor:Padding>${' '.repeat(2048)}</vendor:Padding>`,
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('passes ordinary XMP through the scrubber untouched', async () => {
+    const segment = customXmpSegment({
+      namespaces:
+        'xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"',
+      attributes: 'xmp:CreateDate="2024-06-01T12:34:56"',
+      children:
+        '<dc:title><rdf:Alt><rdf:li xml:lang="x-default">Title</rdf:li></rdf:Alt></dc:title>',
+    });
+    const { out, removed } = await scrubbed([segment]);
+    expect(out.includes(segment.payload)).toBe(true);
+    expect(removed).toEqual([]);
+    expect(inspectJpegPreviews(out)).toEqual([]);
+  });
+});
+
+describe('JPEG comments that carry an image', () => {
+  const comment = (payload: Buffer): RawSegment => ({ marker: 0xfe, payload });
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    randomBytes(400),
+  ]);
+  let original: Buffer;
+  let base: Buffer;
+  beforeAll(async () => {
+    original = await encodeJpeg(syntheticPhoto(160, 120), { quality: 80 });
+    base = await encodeJpeg(syntheticPhoto(64, 48));
+  });
+
+  const keptComments = (segment: RawSegment): Buffer[] =>
+    scrubSegments(parseHeader(withSegments(base, [segment])).segments)
+      .segments.filter((s) => s.marker === 0xfe)
+      .map((s) => Buffer.from(s.payload));
+
+  const kinds = (segment: RawSegment): string[] =>
+    inspectJpegPreviews(withSegments(base, [segment])).map((f) => f.kind);
+
+  it('flags raw image bytes and base64 images in a comment', () => {
+    const base64 = original.toString('base64');
+    for (const payload of [
+      Buffer.concat([Buffer.from('shot on a phone '), original]),
+      Buffer.concat([Buffer.from('shot on a phone '), png]),
+      Buffer.from(base64),
+      Buffer.from(base64.replace(/.{76}/g, '$&\n')),
+      Buffer.from(png.toString('base64')),
+    ]) {
+      expect(kinds(comment(payload))).toContain('comment-embedded-image');
+    }
+  });
+
+  it('flags raw GIF, WebP, TIFF and HEIC in a comment, and drops them', () => {
+    const riff = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 ')]);
+    const heic = Buffer.concat([Buffer.alloc(4, 0x1c), Buffer.from('ftypheic')]);
+    for (const image of [
+      Buffer.from('GIF89a'),
+      riff,
+      Buffer.from('II*\0'),
+      Buffer.from('MM\0*'),
+      heic,
+    ]) {
+      const carrier = comment(
+        Buffer.concat([Buffer.from('shot on a phone '), image, randomBytes(100)]),
+      );
+      expect(kinds(carrier), image.toString('latin1')).toContain('comment-embedded-image');
+      expect(keptComments(carrier)).toEqual([]);
+    }
+  });
+
+  it('keeps a UTF-8 comment whose characters only resemble a signature', () => {
+    for (const text of ['PNG logo: É', 'ÉPNG', 'Café GIF8 and RIFF and II* and MM']) {
+      const utf8 = comment(Buffer.from(text, 'utf8'));
+      expect(kinds(utf8), text).toEqual([]);
+      expect(keptComments(utf8)).toEqual([utf8.payload]);
+    }
+  });
+
+  it('keeps an ordinary comment byte for byte', () => {
+    const ordinary = comment(Buffer.from('Holiday 2024, edited in pixlad. '.repeat(40)));
+    expect(kinds(ordinary)).toEqual([]);
+    expect(keptComments(ordinary)).toEqual([ordinary.payload]);
+  });
+
+  it('drops a comment that carries an image, so the export is clean', () => {
+    const carrier = comment(Buffer.from(original.toString('base64')));
+    expect(keptComments(carrier)).toEqual([]);
+    const result = scrubSegments(parseHeader(withSegments(base, [carrier])).segments);
+    expect(result.removed).toEqual(['comment with an embedded image']);
   });
 });

@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportEdit, ExportFailure } from '../src/main/export-photo';
 import { hasBase64Image } from '../src/main/jpeg/embedded-images';
 import { iccProfile, parseHeader } from '../src/main/jpeg/parse';
-import { scrubSegments, scrubXmp } from '../src/main/jpeg/metadata';
+import { scrubExif, scrubSegments, scrubXmp } from '../src/main/jpeg/metadata';
 import { inspectJpegPreviews } from '../src/main/jpeg/previews';
 import { rasterizeRectPixels } from '../src/shared/mask';
 import type { MosaicOp } from '../src/shared/types';
@@ -19,16 +19,22 @@ import {
   customXmpSegment,
   decodeRaw,
   encodeJpeg,
+  exifFromIfds,
   exifSegment,
+  exifWithRawPreview,
   googleStandardXmp,
   splitExtendedXmp,
   iccSegments,
   iptcSegment,
   jfifSegment,
   mpfSegment,
+  rawPreviewChunk,
+  segment,
   syntheticPhoto,
   withSegments,
   xmpSegment,
+  type RawIfdEntry,
+  type RawPreviewExifOptions,
   type RawSegment,
   type Rgb,
 } from './helpers/fixtures';
@@ -55,6 +61,14 @@ async function write(jpeg: Buffer, name = `photo-${++counter}.jpg`): Promise<str
   const path = join(dir, name);
   await writeFile(path, jpeg);
   return path;
+}
+
+function jpegWithApp1(payload: Uint8Array): Buffer {
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    segment(0xe1, Buffer.from(payload)),
+    Buffer.from([0xff, 0xd9]),
+  ]);
 }
 
 /** Pixels (in the decoded, stored frame) inside the mosaic mask, and a ring around it. */
@@ -273,6 +287,388 @@ describe('the ICC profile and metadata', () => {
       expect(compare(before, after, far).max).toBe(0);
       expect(compare(before, after, inQuarter).max).toBeGreaterThan(10);
     });
+  }
+});
+
+const rawPreviewPlacements: Array<
+  { name: string } & Pick<RawPreviewExifOptions, 'where' | 'tiles'>
+> = [
+  { name: 'IFD0 strips', where: 'ifd0' },
+  { name: 'IFD0 tiles', where: 'ifd0', tiles: true },
+  { name: 'SubIFD strips', where: 'subifd' },
+  { name: 'IFD1 strips', where: 'ifd1' },
+  { name: 'IFD1 tiles', where: 'ifd1', tiles: true },
+];
+
+const containsChunk = (data: Uint8Array, index: number): boolean =>
+  Buffer.from(data).includes(rawPreviewChunk(index));
+
+describe('uncompressed image data in EXIF', () => {
+  for (const placement of rawPreviewPlacements) {
+    for (const chunks of [1, 2, 3]) {
+      for (const type of [3, 4] as const) {
+        for (const bigEndian of [false, true]) {
+          const label = `${placement.name}, ${chunks} chunk(s), ${type === 3 ? 'SHORT' : 'LONG'}, ${bigEndian ? 'big' : 'little'}-endian`;
+          it(`is zeroed and unlisted: ${label}`, () => {
+            const { payload } = exifWithRawPreview({ ...placement, chunks, type, bigEndian });
+            for (let i = 0; i < chunks; i++) expect(containsChunk(payload, i)).toBe(true);
+
+            const scrubbed = scrubExif(payload);
+
+            for (let i = 0; i < chunks; i++) expect(containsChunk(scrubbed.payload, i)).toBe(false);
+            expect(scrubbed.removed).toContain('EXIF preview');
+            expect(inspectJpegPreviews(jpegWithApp1(scrubbed.payload))).toEqual([]);
+          });
+        }
+      }
+    }
+  }
+
+  it('never throws on a truncated block', () => {
+    const { payload } = exifWithRawPreview({ where: 'ifd1', chunks: 3, type: 3 });
+    for (let length = 0; length <= payload.length; length++) {
+      expect(() => scrubExif(payload.subarray(0, length))).not.toThrow();
+    }
+  });
+
+  it('is not written by an export of a source whose thumbnail is several uncompressed strips', async () => {
+    const base = await encodeJpeg(syntheticPhoto(W, H), { quality: 90 });
+    const jpeg = withSegments(base, [exifWithRawPreview({ where: 'ifd1', chunks: 3, type: 4 })]);
+    const source = await write(jpeg);
+
+    const result = await exportEdit({ sourcePath: source, op });
+
+    const written = await readFile(result.path);
+    for (let i = 0; i < 3; i++) expect(containsChunk(written, i)).toBe(false);
+    expect(inspectJpegPreviews(written)).toEqual([]);
+  });
+});
+
+const CHUNK_LENGTH = rawPreviewChunk(0).length;
+const OFFSETS_ARRAY = 2 * CHUNK_LENGTH;
+const COUNTS_ARRAY = OFFSETS_ARRAY + 8;
+
+const longs = (...values: number[]): Buffer => {
+  const out = Buffer.alloc(values.length * 4);
+  values.forEach((v, i) => out.writeUInt32LE(v, i * 4));
+  return out;
+};
+
+const imageData = (dataAt: number): Buffer =>
+  Buffer.concat([
+    rawPreviewChunk(0),
+    rawPreviewChunk(1),
+    longs(dataAt, dataAt + CHUNK_LENGTH),
+    longs(CHUNK_LENGTH, CHUNK_LENGTH),
+  ]);
+
+const offsetsEntry = (tag: number, over: Partial<RawIfdEntry> = {}): RawIfdEntry => ({
+  tag,
+  type: 4,
+  count: 2,
+  value: OFFSETS_ARRAY,
+  inData: true,
+  ...over,
+});
+
+const countsEntry = (tag: number, over: Partial<RawIfdEntry> = {}): RawIfdEntry => ({
+  tag,
+  type: 4,
+  count: 2,
+  value: COUNTS_ARRAY,
+  inData: true,
+  ...over,
+});
+
+const firstChunk = { count: 1, value: 0 };
+const secondChunk = { count: 1, value: CHUNK_LENGTH };
+const inlineLength = { count: 1, value: CHUNK_LENGTH, inData: false };
+
+function expectNoUnflaggedChunk(payload: Uint8Array, chunks = 2): void {
+  const indexes = Array.from({ length: chunks }, (_, i) => i);
+  for (const i of indexes) expect(containsChunk(payload, i)).toBe(true);
+
+  const scrubbed = scrubExif(payload).payload;
+
+  const leaked = indexes.some((i) => containsChunk(scrubbed, i));
+  const flagged = inspectJpegPreviews(jpegWithApp1(scrubbed)).length > 0;
+  expect(!leaked || flagged, 'chunk bytes remain and the preview check reports nothing').toBe(true);
+}
+
+describe('image data the scrubber cannot account for', () => {
+  const ifd0 = (...entries: RawIfdEntry[]): Uint8Array =>
+    exifFromIfds([entries], imageData).payload;
+
+  it('is flagged when strip offsets have no byte counts', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111)));
+  });
+
+  it('is flagged when tile offsets have no byte counts', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x144)));
+  });
+
+  it('is flagged when the byte counts are fewer than the offsets', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111), countsEntry(0x117, inlineLength)));
+  });
+
+  for (const [name, type] of [
+    ['an undefined type', 0],
+    ['SLONG', 9],
+  ] as const) {
+    it(`is flagged when the strip offsets are ${name}`, () => {
+      expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111, { type }), countsEntry(0x117)));
+    });
+  }
+
+  it('is flagged when the byte counts are SLONG', () => {
+    expectNoUnflaggedChunk(ifd0(offsetsEntry(0x111), countsEntry(0x117, { type: 9 })));
+  });
+
+  it('is flagged when a second strip offsets entry points at another chunk', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, inlineLength),
+        offsetsEntry(0x111, { ...secondChunk }),
+      ),
+    );
+  });
+
+  it('is flagged when a strip byte count is zero but its offset is inside the block', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, { count: 1, value: 0, inData: false }),
+      ),
+    );
+  });
+
+  it('is flagged when a tile byte count is zero but its offset is inside the block', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x144, { ...firstChunk }),
+        countsEntry(0x145, { count: 1, value: 0, inData: false }),
+      ),
+    );
+  });
+
+  it('is removed when a strip byte count is zero and its offset is outside the block', () => {
+    const payload = ifd0(
+      offsetsEntry(0x111, { count: 1, value: 0x10000, inData: false }),
+      countsEntry(0x117, { count: 1, value: 0, inData: false }),
+    );
+
+    const scrubbed = scrubExif(payload);
+
+    expect(scrubbed.removed).toContain('EXIF preview');
+    expect(inspectJpegPreviews(jpegWithApp1(scrubbed.payload))).toEqual([]);
+  });
+
+  it('is zeroed when strips and tiles share an IFD', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, inlineLength),
+        offsetsEntry(0x144, { ...secondChunk }),
+        countsEntry(0x145, inlineLength),
+      ),
+    );
+  });
+
+  it('is flagged when the tiles in an IFD with valid strips have no byte counts', () => {
+    expectNoUnflaggedChunk(
+      ifd0(
+        offsetsEntry(0x111, { ...firstChunk }),
+        countsEntry(0x117, inlineLength),
+        offsetsEntry(0x144, { ...secondChunk }),
+      ),
+    );
+  });
+});
+
+describe('an IFD1 the scrubber cannot walk', () => {
+  const orientation: RawIfdEntry = { tag: 0x112, type: 3, count: 1, value: 1 };
+  const strips = [offsetsEntry(0x111), countsEntry(0x117)];
+  const IFD1_COUNT_AT = 6 + 8 + (2 + 12 + 4);
+
+  const withIfd1Count = (count: number, padding = 0): Uint8Array => {
+    const { payload } = exifFromIfds([[orientation], strips], imageData);
+    const patched = Buffer.concat([payload, Buffer.alloc(padding)]);
+    patched.writeUInt16LE(count, IFD1_COUNT_AT);
+    return patched;
+  };
+
+  it('is flagged when its entry count is above the limit', () => {
+    expectNoUnflaggedChunk(withIfd1Count(513, 2 + 513 * 12 + 4));
+  });
+
+  it('is flagged when its table runs past the end of the block', () => {
+    expectNoUnflaggedChunk(withIfd1Count(400));
+  });
+
+  it('is flagged when the IFD chain is longer than the scrubber follows', () => {
+    const filler = Array.from({ length: 66 }, () => [orientation]);
+    expectNoUnflaggedChunk(exifFromIfds([...filler, strips], imageData).payload);
+  });
+
+  it('is flagged when its strip offsets have no byte counts', () => {
+    expectNoUnflaggedChunk(exifFromIfds([[orientation], [offsetsEntry(0x111)]], imageData).payload);
+  });
+
+  it('is still unlinked when it can be walked', () => {
+    const { payload } = exifFromIfds([[orientation], strips], imageData);
+
+    const scrubbed = scrubExif(payload);
+
+    expect(scrubbed.removed).toContain('EXIF thumbnail');
+    expect(inspectJpegPreviews(jpegWithApp1(scrubbed.payload))).toEqual([]);
+  });
+});
+
+function seededFraction(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Rewrites fields of the strip or tile entries in place, leaving the chunk bytes and every
+ * reference to them alone. A mutation that moved or hid a reference would orphan a chunk, which
+ * nothing can detect, so only the fields the scrubber has to fail closed on are touched: the byte
+ * counts entry (tag, type, count, array), the offsets entry's tag and type, and IFD1's entry
+ * count. Lengths only take values that cover at least a whole chunk or are zero, so a chunk is
+ * either zeroed whole or left with a tag for the preview check to find. Longer lengths run on
+ * into whatever follows the chunk, IFD tables included.
+ */
+function mutateImageDataFields(source: Buffer, random: () => number): Buffer {
+  const out = Buffer.from(source);
+  const header = 6;
+  const little = out[header] === 0x49;
+  const r16 = (at: number): number =>
+    little ? out.readUInt16LE(header + at) : out.readUInt16BE(header + at);
+  const r32 = (at: number): number =>
+    little ? out.readUInt32LE(header + at) : out.readUInt32BE(header + at);
+  const w16 = (at: number, v: number): void =>
+    void (little ? out.writeUInt16LE(v, header + at) : out.writeUInt16BE(v, header + at));
+  const w32 = (at: number, v: number): void =>
+    void (little ? out.writeUInt32LE(v, header + at) : out.writeUInt32BE(v, header + at));
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
+
+  const entries: Array<{ tag: number; at: number }> = [];
+  let ifd1At: number | undefined;
+  const queue = [r32(4)];
+  for (let at = queue.shift(); at !== undefined; at = queue.shift()) {
+    const count = r16(at);
+    for (let i = 0; i < count; i++) {
+      const entry = at + 2 + i * 12;
+      entries.push({ tag: r16(entry), at: entry });
+      if (r16(entry) === 0x14a) queue.push(r32(entry + 8));
+    }
+    const next = r32(at + 2 + count * 12);
+    if (next !== 0) {
+      ifd1At = next;
+      queue.push(next);
+    }
+  }
+  const offsets = entries.find((e) => e.tag === 0x111 || e.tag === 0x144)!.at;
+  const counts = entries.find((e) => e.tag === 0x117 || e.tag === 0x145)!.at;
+  const countsType = r16(counts + 2);
+  const countsCount = r32(counts + 4);
+  const width = countsType === 3 ? 2 : 4;
+  const countsArray = width * countsCount > 4 ? r32(counts + 8) : undefined;
+
+  const mutations: Array<() => void> = [
+    () => w16(counts, pick([0x111, 0x117, 0x144, 0x145, 0x112, 0x9999])),
+    () => w16(counts + 2, pick([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])),
+    () =>
+      w32(
+        counts + 4,
+        pick([
+          0,
+          countsCount,
+          0xffffffff,
+          ...(countsArray === undefined ? [] : [countsCount + 1, countsCount + 2]),
+        ]),
+      ),
+    () => w16(offsets, pick([0x111, 0x144])),
+    () => w16(offsets + 2, pick([0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13])),
+  ];
+  if (countsArray !== undefined) {
+    mutations.push(() => {
+      const lengths =
+        width === 2
+          ? [0, CHUNK_LENGTH, CHUNK_LENGTH + 40, CHUNK_LENGTH * 3, 0xffff]
+          : [0, CHUNK_LENGTH, CHUNK_LENGTH + 40, CHUNK_LENGTH * 3, 100000, 0xffffffff];
+      const at = countsArray + width * Math.floor(random() * countsCount);
+      if (width === 2) w16(at, pick(lengths));
+      else w32(at, pick(lengths));
+    });
+  }
+  if (countsArray === undefined && countsCount === 1) {
+    mutations.push(() =>
+      (width === 2 ? w16 : w32)(counts + 8, pick([0, CHUNK_LENGTH + 40, CHUNK_LENGTH * 3])),
+    );
+  }
+  if (ifd1At !== undefined) {
+    const original = r16(ifd1At);
+    mutations.push(() => w16(ifd1At, original + Math.floor(random() * (600 - original))));
+  }
+
+  for (let n = 1 + Math.floor(random() * 3); n > 0; n--) pick(mutations)();
+  return out;
+}
+
+describe('scrubbing EXIF with damaged strip and tile fields', () => {
+  const placements = rawPreviewPlacements.map(({ where, tiles }) => ({ where, tiles }));
+
+  it('leaves no chunk bytes behind unless the preview check reports the block', () => {
+    const random = seededFraction(0x5eed);
+    const outcomes = { clean: 0, flagged: 0 };
+    for (let run = 0; run < 4000; run++) {
+      const placement = placements[Math.floor(random() * placements.length)]!;
+      const chunks = 1 + Math.floor(random() * 3);
+      const { payload } = exifWithRawPreview({
+        ...placement,
+        chunks,
+        type: random() < 0.5 ? 3 : 4,
+        bigEndian: random() < 0.5,
+      });
+      const regions = Array.from({ length: chunks }, (_, i) => {
+        const at = payload.indexOf(rawPreviewChunk(i));
+        return [at, at + CHUNK_LENGTH] as const;
+      });
+      const damaged = mutateImageDataFields(payload, random);
+
+      const scrubbed = scrubExif(damaged).payload;
+
+      const flagged = inspectJpegPreviews(jpegWithApp1(scrubbed)).length > 0;
+      const leaked = regions.some(([from, to]) => scrubbed.subarray(from, to).some((b) => b !== 0));
+      expect(!leaked || flagged, `run ${run}: chunk bytes remain and nothing is reported`).toBe(
+        true,
+      );
+      outcomes[flagged ? 'flagged' : 'clean']++;
+    }
+    expect(outcomes.clean).toBeGreaterThan(100);
+    expect(outcomes.flagged).toBeGreaterThan(100);
+  });
+});
+
+describe('the preview check and uncompressed image data in EXIF', () => {
+  for (const placement of rawPreviewPlacements) {
+    for (const type of [3, 4] as const) {
+      it(`flags ${placement.name} stored as ${type === 3 ? 'SHORT' : 'LONG'}`, () => {
+        const { payload } = exifWithRawPreview({ ...placement, chunks: 2, type });
+
+        const findings = inspectJpegPreviews(jpegWithApp1(payload));
+
+        expect(findings.map((f) => f.kind)).toContain('exif-image-data');
+      });
+    }
   }
 });
 
@@ -919,5 +1315,250 @@ describe('JPEG comments that carry an image', () => {
     expect(keptComments(carrier)).toEqual([]);
     const result = scrubSegments(parseHeader(withSegments(base, [carrier])).segments);
     expect(result.removed).toEqual(['comment with an embedded image']);
+  });
+});
+
+describe('image data under a table that other image data overlaps', () => {
+  type Entry = [tag: number, type: number, count: number, value: number];
+  const C = CHUNK_LENGTH;
+
+  const block = (
+    size: number,
+    ifds: Array<{ at: number; entries: Entry[]; next: number; count?: number }>,
+    chunkAt: number,
+    { little = true, ifd0 = 8, longs = [] as Array<[at: number, value: number]> } = {},
+  ): Uint8Array => {
+    const tiff = Buffer.alloc(size);
+    const w16 = (v: number, at: number): number =>
+      little ? tiff.writeUInt16LE(v, at) : tiff.writeUInt16BE(v, at);
+    const w32 = (v: number, at: number): number =>
+      little ? tiff.writeUInt32LE(v, at) : tiff.writeUInt32BE(v, at);
+    tiff.write(little ? 'II' : 'MM', 0, 'latin1');
+    w16(42, 2);
+    w32(ifd0, 4);
+    for (const { at, entries, next, count } of ifds) {
+      w16(count ?? entries.length, at);
+      entries.forEach(([tag, type, n, value], i) => {
+        w16(tag, at + 2 + i * 12);
+        w16(type, at + 4 + i * 12);
+        w32(n, at + 6 + i * 12);
+        w32(value, at + 10 + i * 12);
+      });
+      if (count === undefined) w32(next, at + 2 + entries.length * 12);
+    }
+    for (const [at, value] of longs) w32(value, at);
+    rawPreviewChunk(0).copy(tiff, chunkAt);
+    return Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]);
+  };
+
+  for (const little of [true, false]) {
+    it(`is flagged when a thumbnail covers the IFD0 pointer (${little ? 'II' : 'MM'})`, () => {
+      expectNoUnflaggedChunk(
+        block(
+          400,
+          [
+            {
+              at: 8,
+              entries: [
+                [0x201, 4, 1, little ? 5 : 4],
+                [0x202, 4, 1, 3],
+              ],
+              next: 0,
+            },
+            {
+              at: 0x108,
+              entries: [
+                [0x111, 4, 1, 300],
+                [0x8769, 4, 1, 8],
+              ],
+              next: 0,
+            },
+          ],
+          300,
+          { little, ifd0: 0x108 },
+        ),
+        1,
+      );
+    });
+  }
+
+  const exifPointers: Array<[string, Entry, boolean, Array<[number, number]>]> = [
+    ['a SHORT', [0x8769, 3, 1, 200 << 16], false, []],
+    ['a SHORT with a padding byte', [0x8769, 3, 1, 200 | (1 << 16)], true, []],
+    ['two SHORT', [0x8769, 3, 2, 200 | (201 << 16)], true, []],
+    [
+      'two LONG',
+      [0x8769, 4, 2, 400],
+      true,
+      [
+        [400, 200],
+        [404, 480],
+      ],
+    ],
+  ];
+  for (const [label, pointer, little, longs] of exifPointers) {
+    it(`is flagged when a thumbnail covers an IFD named by ${label} Exif pointer`, () => {
+      expectNoUnflaggedChunk(
+        block(
+          500,
+          [
+            { at: 8, entries: [pointer, [0x201, 4, 1, 200], [0x202, 4, 1, 60]], next: 0 },
+            { at: 200, entries: [[0x111, 4, 1, 300]], next: 0 },
+          ],
+          300,
+          { little, longs },
+        ),
+        1,
+      );
+    });
+  }
+
+  it('is flagged when a thumbnail rewrites a SubIFD pointer array', () => {
+    expectNoUnflaggedChunk(
+      block(
+        500,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x14a, 4, 2, 400],
+              [0x201, 4, 1, 405],
+              [0x202, 4, 1, 1],
+            ],
+            next: 0,
+          },
+          { at: 456, entries: [[0x111, 4, 1, 300]], next: 0 },
+          { at: 480, entries: [], next: 0 },
+        ],
+        300,
+        {
+          longs: [
+            [400, 480],
+            [404, 456],
+          ],
+        },
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a strip covers the next IFD table', () => {
+    expectNoUnflaggedChunk(
+      block(
+        400,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x111, 4, 1, 38],
+              [0x117, 4, 1, 100],
+            ],
+            next: 38,
+          },
+          {
+            at: 38,
+            entries: [
+              [0x111, 4, 1, 300],
+              [0x117, 4, 1, C],
+            ],
+            next: 0,
+          },
+        ],
+        300,
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a later strip covers a table that kept a tag', () => {
+    expectNoUnflaggedChunk(
+      block(
+        300,
+        [
+          { at: 8, entries: [[0x111, 4, 1, 200]], next: 26 },
+          {
+            at: 26,
+            entries: [
+              [0x111, 4, 1, 8],
+              [0x117, 4, 1, 40],
+            ],
+            next: 0,
+          },
+        ],
+        200,
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a strip covers a table that cannot be walked', () => {
+    expectNoUnflaggedChunk(
+      block(
+        500,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x111, 4, 1, 296],
+              [0x117, 4, 1, 16],
+              [0x14a, 4, 1, 300],
+            ],
+            next: 0,
+          },
+          {
+            at: 300,
+            entries: [
+              [0x111, 4, 1, 420],
+              [0x117, 4, 1, C],
+            ],
+            next: 0,
+            count: 400,
+          },
+        ],
+        420,
+      ),
+      1,
+    );
+  });
+
+  it('is flagged when a JPEG marker in a kept entry runs over a kept strip tag', () => {
+    const payload = Buffer.from(
+      block(
+        300,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x9999, 7, 4, 0xffd8ff00],
+              [0x111, 4, 1, 200],
+            ],
+            next: 0,
+          },
+        ],
+        200,
+      ),
+    );
+    payload.writeUInt16BE(0xffd9, 6 + 8 + 2 + 24 + 4);
+    expectNoUnflaggedChunk(payload, 1);
+  });
+
+  it('is flagged when an IFD1 overlapping IFD0 shares its kept entry', () => {
+    expectNoUnflaggedChunk(
+      block(
+        300,
+        [
+          {
+            at: 8,
+            entries: [
+              [0x9999, 4, 1, 0x10000],
+              [0x111, 4, 1, 200],
+            ],
+            next: 20,
+          },
+        ],
+        200,
+      ),
+      1,
+    );
   });
 });

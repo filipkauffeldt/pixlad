@@ -193,6 +193,9 @@ function resource(id: number, nameField: Uint8Array, data: Buffer): Buffer {
 
 // ------------------------------------------------------------------------------------- EXIF
 
+const IMAGE_DATA_TAGS = new Set([0x111, 0x117, 0x144, 0x145]);
+const DOOMED_TAGS = new Set([0x201, 0x202, 0x2e, 0xc51b, ...IMAGE_DATA_TAGS]);
+
 const TYPE_SIZE: Record<number, number> = {
   1: 1,
   2: 1,
@@ -209,23 +212,28 @@ const TYPE_SIZE: Record<number, number> = {
   13: 4,
 };
 
+const IFD_POINTER_TAGS = new Set([0x8769, 0x8825, 0xa005, 0x14a]);
+
 /**
  * Take the thumbnail and preview out of an EXIF block: IFD1 is unlinked and blanked together with
  * its image data, preview tags are deleted from every IFD, and any JPEG stream still inside the
  * block (maker notes) is zeroed in place so nothing else changes offsets.
+ *
+ * Whatever cannot be zeroed with certainty stays visible to `inspectJpegPreviews`: strip and tile
+ * tags whose chunks cannot be located, and an IFD1 that cannot be walked to the end, keep their
+ * tags and their link so the export is refused.
  */
 export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: string[] } {
   const out = Uint8Array.from(payload);
   const removed: string[] = [];
   const tiff = out.subarray(6);
+  const original = Uint8Array.from(tiff);
   const little = tiff[0] === 0x49;
-  const view = new DataView(tiff.buffer, tiff.byteOffset, tiff.byteLength);
+  const view = new DataView(original.buffer, original.byteOffset, original.byteLength);
   const u16 = (at: number): number =>
     at >= 0 && at + 2 <= tiff.length ? view.getUint16(at, little) : 0;
   const u32 = (at: number): number =>
     at >= 0 && at + 4 <= tiff.length ? view.getUint32(at, little) : 0;
-  const set32 = (at: number, v: number): void => void view.setUint32(at, v, little);
-  const set16 = (at: number, v: number): void => void view.setUint16(at, v, little);
   if (tiff.length < 8 || (tiff[0] !== 0x49 && tiff[0] !== 0x4d) || u16(2) !== 42) {
     return { payload: out, removed };
   }
@@ -233,85 +241,131 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
     if (from >= 0 && length > 0 && from + length <= tiff.length) tiff.fill(0, from, from + length);
   };
   const visited = new Set<number>();
+  const tables = new Map<number, Buffer>();
+  const spans = new Map<number, number>();
+  let unwalkable = 0;
+  const pointerArrays: Array<[at: number, size: number]> = [[0, 8]];
+
+  const pointerTargets = (entry: number): number[] => {
+    const type = u16(entry + 2);
+    const count = u32(entry + 4);
+    const unit = type === 3 ? 2 : type === 4 || type === 13 ? 4 : 0;
+    const size = unit * count;
+    const base = size <= 4 ? entry + 8 : u32(entry + 8);
+    if (unit === 0 || count === 0 || count > 64 || base + size > tiff.length) return [];
+    if (size > 4) pointerArrays.push([base, size]);
+    return Array.from({ length: count }, (_, i) =>
+      unit === 2 ? u16(base + i * 2) : u32(base + i * 4),
+    );
+  };
 
   const valueAt = (entry: number): number => {
     const type = u16(entry + 2);
     return type === 3 ? u16(entry + 8) : u32(entry + 8);
   };
 
-  const walkIfd = (offset: number, isThumbnail: boolean): void => {
-    if (offset < 8 || visited.has(offset) || visited.size > 64) return;
-    visited.add(offset);
+  const valuesAt = (entry: number): number[] | undefined => {
+    const type = u16(entry + 2);
+    const unit = type === 3 ? 2 : type === 4 ? 4 : 0;
+    const count = u32(entry + 4);
+    const size = unit * count;
+    const base = size <= 4 ? entry + 8 : u32(entry + 8);
+    if (unit === 0 || base < 0 || base + size > tiff.length) return undefined;
+    return Array.from({ length: count }, (_, i) =>
+      unit === 2 ? u16(base + i * 2) : u32(base + i * 4),
+    );
+  };
+
+  const stuck = new Set<number>();
+  const zeroImageChunks = (
+    entries: Array<{ tag: number; at: number }>,
+    offsetsTag: number,
+    countsTag: number,
+  ): void => {
+    const offsets = entries.filter((e) => e.tag === offsetsTag);
+    const counts = entries.filter((e) => e.tag === countsTag);
+    if (offsets.length === 0 && counts.length === 0) return;
+    const from = offsets.length === 1 ? valuesAt(offsets[0]!.at) : undefined;
+    const lengths = counts.length === 1 ? valuesAt(counts[0]!.at) : undefined;
+    const provable =
+      from &&
+      lengths &&
+      lengths.length >= from.length &&
+      !from.some((start, i) => lengths[i] === 0 && start >= 8 && start < tiff.length);
+    if (provable) {
+      from.forEach((start, i) => zero(start, Math.min(lengths[i]!, tiff.length - start)));
+    } else {
+      for (const e of [...offsets, ...counts]) stuck.add(e.at);
+    }
+  };
+
+  const walkIfd = (offset: number, isThumbnail: boolean): boolean => {
+    if (offset < 8 || visited.has(offset)) return false;
     const count = u16(offset);
-    if (count > 512 || offset + 2 + count * 12 + 4 > tiff.length) return;
+    const span = Math.min(2 + count * 12 + 4, tiff.length - offset);
+    if (visited.size > 64 || count > 512 || offset + 2 + count * 12 + 4 > tiff.length) {
+      unwalkable++;
+      if (span > 0) {
+        tables.set(offset, Buffer.from(original.subarray(offset, offset + span)));
+        spans.set(offset, span);
+      }
+      return false;
+    }
+    visited.add(offset);
     const entries: Array<{ tag: number; at: number }> = [];
     for (let i = 0; i < count; i++)
       entries.push({ tag: u16(offset + 2 + i * 12), at: offset + 2 + i * 12 });
     const thumbOffset = entries.find((e) => e.tag === 0x201);
     const thumbLength = entries.find((e) => e.tag === 0x202);
     if (thumbOffset && thumbLength) zero(valueAt(thumbOffset.at), valueAt(thumbLength.at));
-    const stripOffsets = entries.find((e) => e.tag === 0x111);
-    const stripCounts = entries.find((e) => e.tag === 0x117);
-    if (
-      isThumbnail &&
-      stripOffsets &&
-      stripCounts &&
-      u32(stripOffsets.at + 4) === 1 &&
-      u32(stripCounts.at + 4) === 1
-    ) {
-      zero(valueAt(stripOffsets.at), valueAt(stripCounts.at));
-    }
-    const doomed = new Set([0x201, 0x202, 0x2e, 0xc51b]);
+    zeroImageChunks(entries, 0x111, 0x117);
+    zeroImageChunks(entries, 0x144, 0x145);
     const next = u32(offset + 2 + count * 12);
-    // Follow the sub-IFD pointers before the table is rewritten.
     for (const e of entries) {
-      if (e.tag === 0x8769 || e.tag === 0x8825 || e.tag === 0xa005) walkIfd(u32(e.at + 8), false);
-      if (e.tag === 0x14a) {
-        const n = u32(e.at + 4);
-        const base = n * 4 <= 4 ? e.at + 8 : u32(e.at + 8);
-        for (let i = 0; i < Math.min(n, 16); i++) walkIfd(u32(base + i * 4), false);
-      }
+      if (IFD_POINTER_TAGS.has(e.tag)) for (const at of pointerTargets(e.at)) walkIfd(at, false);
     }
     for (const e of entries) {
-      if (doomed.has(e.tag) && e.tag !== 0x2e && e.tag !== 0xc51b) removed.push('EXIF thumbnail');
+      if (e.tag === 0x201 || e.tag === 0x202) removed.push('EXIF thumbnail');
+      if (IMAGE_DATA_TAGS.has(e.tag) && !stuck.has(e.at)) removed.push('EXIF preview');
       if ((e.tag === 0x2e || e.tag === 0xc51b) && TYPE_SIZE[u16(e.at + 2)] !== undefined) {
         const size = TYPE_SIZE[u16(e.at + 2)]! * u32(e.at + 4);
         if (size > 4) zero(u32(e.at + 8), size);
         removed.push('EXIF preview');
       }
     }
-    const kept = entries.filter((e) => !doomed.has(e.tag));
-    if (kept.length !== entries.length) {
-      const raw = Buffer.from(tiff.subarray(offset + 2, offset + 2 + count * 12));
-      const end = offset + 2 + count * 12 + 4;
-      tiff.fill(0, offset, end);
-      set16(offset, kept.length);
-      kept.forEach((e, i) => {
-        Buffer.from(raw.subarray(e.at - offset - 2, e.at - offset - 2 + 12)).copy(
-          tiff,
-          offset + 2 + i * 12,
-        );
-      });
-      set32(offset + 2 + kept.length * 12, next);
-    }
-    const nextAt = offset + 2 + kept.length * 12;
+    const kept = entries.filter((e) => !DOOMED_TAGS.has(e.tag) || stuck.has(e.at));
+    const table = Buffer.alloc(2 + kept.length * 12 + 4);
+    const put = little ? table.writeUInt16LE.bind(table) : table.writeUInt16BE.bind(table);
+    const put32 = little ? table.writeUInt32LE.bind(table) : table.writeUInt32BE.bind(table);
+    put(kept.length, 0);
+    kept.forEach((e, i) => table.set(original.subarray(e.at, e.at + 12), 2 + i * 12));
+    let complete = true;
+    let linked = next;
     if (next !== 0) {
+      const stuckBefore = stuck.size;
+      const unwalkableBefore = unwalkable;
+      const walked = walkIfd(next, true);
       if (isThumbnail || offset === u32(4)) {
-        // IFD1 (the thumbnail IFD): walk it to find its image data, blank it, unlink it.
-        const before = visited.size;
-        walkIfd(next, true);
-        void before;
-        const c1 = u16(next);
-        if (c1 <= 512 && next + 2 + c1 * 12 + 4 <= tiff.length)
-          tiff.fill(0, next, next + 2 + c1 * 12 + 4);
-        set32(nextAt, 0);
-        removed.push('EXIF thumbnail');
-      } else {
-        walkIfd(next, true);
+        if (walked && stuck.size === stuckBefore && unwalkable === unwalkableBefore) {
+          tiff.fill(0, next, next + 2 + u16(next) * 12 + 4);
+          tables.delete(next);
+          linked = 0;
+          removed.push('EXIF thumbnail');
+        } else {
+          complete = false;
+        }
       }
     }
+    put32(linked, 2 + kept.length * 12);
+    tables.set(offset, table);
+    spans.set(offset, 2 + count * 12 + 4);
+    return complete;
   };
   walkIfd(u32(4), false);
+  for (const [offset, table] of tables) {
+    tiff.fill(0, offset, offset + spans.get(offset)!);
+    tiff.set(table, offset);
+  }
 
   // Anything that still looks like a JPEG stream in the block is a preview: zero it.
   for (let at = 0; at + 3 < tiff.length; at++) {
@@ -322,6 +376,14 @@ export function scrubExif(payload: Uint8Array): { payload: Uint8Array; removed: 
       at = end;
     }
   }
+  const intact =
+    [...tables].every(([offset, table]) =>
+      table.equals(tiff.subarray(offset, offset + table.length)),
+    ) &&
+    pointerArrays.every(([at, size]) =>
+      Buffer.from(original.subarray(at, at + size)).equals(tiff.subarray(at, at + size)),
+    );
+  if (!intact) return { payload: Uint8Array.from(payload), removed: [] };
   return { payload: out, removed: [...new Set(removed)] };
 }
 

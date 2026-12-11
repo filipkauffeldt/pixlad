@@ -20,6 +20,7 @@ export type PreviewFindingKind =
   | 'exif-thumbnail-tags'
   | 'exif-jpgfromraw'
   | 'exif-previewimage'
+  | 'exif-image-data'
   | 'exif-embedded-jpeg'
   | 'photoshop-thumbnail'
   | 'xmp-thumbnail'
@@ -90,8 +91,17 @@ const TAG_JPEG_INTERCHANGE_FORMAT = 0x0201;
 const TAG_JPEG_INTERCHANGE_FORMAT_LENGTH = 0x0202;
 const TAG_STRIP_OFFSETS = 0x0111;
 const TAG_STRIP_BYTE_COUNTS = 0x0117;
+const TAG_TILE_OFFSETS = 0x0144;
+const TAG_TILE_BYTE_COUNTS = 0x0145;
 const TAG_JPEG_FROM_RAW = 0x002e;
 const TAG_PREVIEW_IMAGE = 0xc51b;
+
+const IMAGE_DATA_TAGS = new Set([
+  TAG_STRIP_OFFSETS,
+  TAG_STRIP_BYTE_COUNTS,
+  TAG_TILE_OFFSETS,
+  TAG_TILE_BYTE_COUNTS,
+]);
 
 /**
  * Finds anything that could carry a preview of the original image.
@@ -398,13 +408,11 @@ function inspectTiff(tiff: Uint8Array, findings: PreviewFinding[]): void {
       if (tag === TAG_PREVIEW_IMAGE) {
         findings.push({ kind: 'exif-previewimage', detail: `tag 0xc51b in ${current.label}` });
       }
-      if (tag === TAG_STRIP_OFFSETS || tag === TAG_STRIP_BYTE_COUNTS) {
-        if (current.thumbnailIfd) {
-          findings.push({
-            kind: 'exif-ifd1',
-            detail: `strips in ${current.label} at TIFF offset ${current.offset}`,
-          });
-        }
+      if (IMAGE_DATA_TAGS.has(tag)) {
+        findings.push({
+          kind: 'exif-image-data',
+          detail: `tag 0x${tag.toString(16)} in ${current.label}`,
+        });
       }
       if (tag === TAG_EXIF_IFD || tag === TAG_GPS_IFD || tag === TAG_INTEROP_IFD) {
         const offsets = readOffsets(tiff, little, type, valueCount, entry);

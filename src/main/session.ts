@@ -111,12 +111,13 @@ export class Session {
           continue;
         }
         const id = String(++this.counter);
+        this.byPath.set(path, id);
         try {
           const info = await readPhotoInfo(path, id);
           this.photos.set(id, info);
-          this.byPath.set(path, id);
           photos.push(info);
         } catch (cause) {
+          this.byPath.delete(path);
           const reason =
             cause instanceof JpegError
               ? cause.message
@@ -127,7 +128,10 @@ export class Session {
     };
     await Promise.all(Array.from({ length: 8 }, worker));
     // Keep the order the files were given in.
-    const order = new Map(files.map((p, i) => [p, i]));
+    const order = new Map<string, number>();
+    files.forEach((p, i) => {
+      if (!order.has(p)) order.set(p, i);
+    });
     photos.sort((a, b) => order.get(a.path)! - order.get(b.path)!);
     rejected.sort((a, b) => order.get(a.path)! - order.get(b.path)!);
     const refused: Refusal[] = [

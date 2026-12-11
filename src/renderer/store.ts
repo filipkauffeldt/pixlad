@@ -7,8 +7,10 @@ import type { ReleaseNote } from '../shared/update';
 import { opHasAddedArea, type Point, type Rect, type Shape } from '../shared/types';
 import {
   facesInLasso,
+  newAreaId,
   opFromAreas,
   withDetectedFaces,
+  withoutBurnedAreas,
   withoutFacesInside,
   type FaceData,
   type FaceShape,
@@ -497,7 +499,13 @@ export const actions = {
     if (!id) return;
     editAreas(id, (areas) => [
       ...areas,
-      { kind: shape.type === 'rect' ? 'rect' : 'lasso', mode, enabled: true, shape },
+      {
+        id: newAreaId(),
+        kind: shape.type === 'rect' ? 'rect' : 'lasso',
+        mode,
+        enabled: true,
+        shape,
+      },
     ]);
   },
 
@@ -667,26 +675,26 @@ export const actions = {
     if (!photo || !hasMosaic(photo)) return false;
     const rev = photo.rev;
     const op = opOf(photo);
-    const exportedAreas = photo.areas;
+    const exportedIds = new Set(photo.areas.filter((area) => area.enabled).map((area) => area.id));
     updatePhoto(id, (p) => ({ ...p, status: 'exporting', message: 'Exporting…' }));
     const result = await window.api.exportPhoto(id, op);
     if (result.ok && result.overwrote) {
-      // The file now holds these areas and they cannot be taken out again, so they stop being
-      // edits. Only what was drawn while the export ran is still to be exported.
+      // The file now holds the areas that were on and they cannot be taken out again, so they stop
+      // being edits. Areas that were off, and anything drawn while the export ran, are still edits.
       updatePhoto(id, (p) => {
-        const areas = p.areas.filter((area) => !exportedAreas.includes(area));
+        const areas = withoutBurnedAreas(p.areas, exportedIds);
         const nextRev = p.rev + 1;
-        return {
+        const next = {
           ...p,
           areas,
           undo: [],
           redo: [],
           rev: nextRev,
-          exportedRev: areas.length === 0 ? nextRev : p.exportedRev,
-          status: 'exported',
+          status: 'exported' as const,
           fileVersion: p.fileVersion + 1,
           message: `Saved over ${result.name}`,
         };
+        return { ...next, exportedRev: hasMosaic(next) ? p.exportedRev : nextRev };
       });
     } else if (result.ok) {
       updatePhoto(id, (p) => ({

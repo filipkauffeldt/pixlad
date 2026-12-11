@@ -9,6 +9,8 @@ import type { MosaicArea, MosaicOp, Point, Polygon, Rect, Shape } from '../share
 export type RetouchMode = 'add' | 'subtract';
 
 export interface RetouchArea {
+  /** Stays the same through every edit of the area. */
+  id: number;
   kind: 'rect' | 'lasso' | 'face';
   mode: RetouchMode;
   /** An area that is off stays in the list so it can be switched on again. */
@@ -166,6 +168,9 @@ export function faceShape(face: FaceData, padding: number): Shape {
   }
 }
 
+let lastAreaId = 0;
+export const newAreaId = (): number => ++lastAreaId;
+
 export function areaShape(area: RetouchArea, facePadding: number): Shape {
   if (area.face) return faceShape(area.face, facePadding);
   if (!area.shape) throw new Error('a retouch area has neither a shape nor a face');
@@ -250,12 +255,31 @@ export function withDetectedFaces(
   return [
     ...areas,
     ...fresh.map((found): RetouchArea => ({
+      id: newAreaId(),
       kind: 'face',
       mode,
       enabled: true,
       face: { ...found },
     })),
   ];
+}
+
+/**
+ * The areas left once those in `burned` are in the file. A subtract only carves the adds before
+ * it, so one stays while an add that is not in the file comes earlier.
+ */
+export function withoutBurnedAreas(
+  areas: readonly RetouchArea[],
+  burned: ReadonlySet<number>,
+): RetouchArea[] {
+  let addRemains = false;
+  return areas.filter((area) => {
+    if (!burned.has(area.id)) {
+      addRemains ||= area.mode === 'add';
+      return true;
+    }
+    return area.mode === 'subtract' && addRemains;
+  });
 }
 
 /** The areas without the detected faces whose centre lies inside `region`. Drawn areas stay. */

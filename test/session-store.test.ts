@@ -116,3 +116,52 @@ describe('removing a photo from the session', () => {
     expect(api.removePhoto).toHaveBeenCalledWith('a');
   });
 });
+
+describe('opening photos from outside the window', () => {
+  const added = (...ids: string[]): AddResult => ({
+    photos: ids.map((id) => photo(id)),
+    refused: [],
+    duplicates: 0,
+    firstId: ids[0],
+  });
+
+  it('shows the first of the new photos', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b', 'c'));
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg']);
+    await actions.addPaths(['/photos/b.jpg', '/photos/c.jpg'], true);
+    expect(getState().photos.map((p) => p.info.id)).toEqual(['a', 'b', 'c']);
+    expect(getState().currentId).toBe('b');
+  });
+
+  it('shows a photo that is already in the session', async () => {
+    api.addPaths
+      .mockResolvedValueOnce(added('a', 'b'))
+      .mockResolvedValueOnce({ photos: [], refused: [], duplicates: 1, firstId: 'b' });
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg', '/photos/b.jpg']);
+    await actions.addPaths(['/photos/b.jpg'], true);
+    expect(getState().currentId).toBe('b');
+  });
+
+  it('stays on the current photo while a question about it is open', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b'));
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg']);
+    actions.addShape(rect, 'add');
+    actions.remove('a');
+    await actions.addPaths(['/photos/b.jpg'], true);
+    expect(getState().photos).toHaveLength(2);
+    expect(getState().currentId).toBe('a');
+  });
+
+  it('shows the first photo of the first chunk only', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b'));
+    const { actions, getState } = await store();
+    await actions.addPaths(
+      Array.from({ length: 26 }, (_, i) => `/photos/${i}.jpg`),
+      true,
+    );
+    expect(getState().currentId).toBe('a');
+  });
+});

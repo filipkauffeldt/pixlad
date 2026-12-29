@@ -185,6 +185,9 @@ export const subscribe = (l: () => void): (() => void) => {
 };
 export const useApp = (): AppState => useSyncExternalStore(subscribe, getState, getState);
 
+const isAsking = (s: AppState): boolean =>
+  [s.exportChoice, s.overwriteConfirm, s.removePhotoQuestion, s.removeQuestion].some(Boolean);
+
 /** Resolves once `ready` holds, checked after every change to the state. */
 const until = (ready: () => boolean): Promise<void> =>
   new Promise((resolve) => {
@@ -429,8 +432,9 @@ export const actions = {
   },
 
   /** Add dropped files and folders. In chunks, so the window stays responsive for hundreds. */
-  async addPaths(paths: string[]): Promise<void> {
+  async addPaths(paths: string[], showFirst = false): Promise<void> {
     set({ adding: true });
+    let shown = !showFirst;
     const refused: string[] = [];
     let duplicates = 0;
     try {
@@ -443,6 +447,10 @@ export const actions = {
             photos: [...s.photos, ...result.photos.map(newPhoto)],
             currentId: s.currentId ?? result.photos[0]!.id,
           }));
+        }
+        if (!shown && result.firstId) {
+          shown = true;
+          if (!isAsking(state)) actions.select(result.firstId);
         }
       }
     } catch (cause) {

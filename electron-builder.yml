@@ -98,6 +98,8 @@ linux:
     - target: AppImage
       arch: x64
   category: Graphics
+  mimeTypes:
+    - image/jpeg
   # A folder of <size>x<size>.png files (`pnpm render-icon`). With the single 1024 px icon.png the
   # rpm installs it as hicolor/1024x1024, which desktop environments do not look in, so the
   # launcher shows a generic icon.

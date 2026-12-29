@@ -718,9 +718,8 @@ export const actions = {
     return result.ok;
   },
 
-  async exportCurrent(confirmed = false): Promise<void> {
-    const id = state.currentId;
-    const photo = currentPhoto(state);
+  async exportCurrent(confirmed = false, id = state.currentId): Promise<void> {
+    const photo = state.photos.find((p) => p.info.id === id);
     if (!id || !photo || !hasMosaic(photo) || photo.status === 'exporting') return;
     // Outlines still coming in would be missing from the file.
     if (state.tracing?.photoId === id) return;
@@ -741,10 +740,11 @@ export const actions = {
    */
   async chooseExportTarget(target: ExportTarget): Promise<void> {
     const choice = state.exportChoice;
+    const id = state.currentId;
     set({ exportChoice: undefined });
     await actions.setExportTarget(target);
     if (choice?.anchor === 'all') await actions.exportAll(true);
-    else await actions.exportCurrent(true);
+    else await actions.exportCurrent(true, id);
   },
 
   cancelExportChoice: (): void => set({ exportChoice: undefined }),

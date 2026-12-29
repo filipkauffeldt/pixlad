@@ -164,4 +164,23 @@ describe('opening photos from outside the window', () => {
     );
     expect(getState().currentId).toBe('a');
   });
+
+  it('exports the photo the choice was made for when another one opens meanwhile', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b'));
+    const exportPhoto = vi.fn(async () => ({ ok: false, message: 'stopped' }));
+    let saved = (): void => undefined;
+    const setExportTarget = vi.fn(() => new Promise<void>((done) => (saved = done)));
+    Object.assign(api, { exportPhoto, setExportTarget });
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg']);
+    actions.addShape(rect, 'add');
+    const exporting = actions.chooseExportTarget('overwrite');
+    await actions.addPaths(['/photos/b.jpg'], true);
+    expect(getState().currentId).toBe('b');
+    actions.addShape(rect, 'add');
+    saved();
+    await exporting;
+    expect(exportPhoto).toHaveBeenCalledTimes(1);
+    expect(exportPhoto).toHaveBeenCalledWith('a', expect.anything());
+  });
 });

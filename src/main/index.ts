@@ -38,7 +38,9 @@ import {
 import { parseVersion } from '../shared/version';
 import { chooseEditPath, type WrittenEdit } from './edit-path';
 import { Limiter, WorkerClient } from './pool';
+import { pathsFromArguments } from './launch-arguments';
 import { parseNotices } from './notices';
+import { OpenQueue } from './open-queue';
 import { Session } from './session';
 import { ThumbCache } from './thumb-cache';
 import { onScreen } from './window-state';
@@ -55,6 +57,10 @@ app.setName('Pixlad');
 protocol.registerSchemesAsPrivileged([
   { scheme: 'pixlad', privileges: { standard: true, secure: true, supportFetchAPI: true } },
 ]);
+
+const launchPaths = pathsFromArguments(process.argv.slice(app.isPackaged ? 1 : 2), process.cwd());
+const openQueue = new OpenQueue();
+openQueue.add(launchPaths);
 
 /**
  * A file shipped with the app: in a packaged build it is in the resources folder, from the source
@@ -257,6 +263,11 @@ function registerIpc(): void {
       ? await dialog.showOpenDialog(window, options)
       : await dialog.showOpenDialog(options);
     return result.canceled ? [] : result.filePaths;
+  });
+  ipcMain.on('open:ready', (event) => {
+    openQueue.connect((paths) => {
+      if (!event.sender.isDestroyed()) event.sender.send('open:paths', paths);
+    });
   });
   ipcMain.handle('session:add', (_e, paths: string[]) => session.add(paths));
   ipcMain.handle('session:remove', (_e, id: string) => {

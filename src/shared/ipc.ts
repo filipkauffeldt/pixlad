@@ -123,6 +123,7 @@ export interface Api {
   pathsForFiles(files: File[]): string[];
   openDialog(): Promise<string[]>;
   addPaths(paths: string[]): Promise<AddResult>;
+  onOpenPaths(listener: (paths: string[]) => void): void;
   removePhoto(id: string): Promise<void>;
   openPhoto(id: string): Promise<void>;
   preview(id: string, op: MosaicOp): Promise<PreviewPatch | null>;

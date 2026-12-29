@@ -8,6 +8,10 @@ const api: Api = {
     files.map((file) => webUtils.getPathForFile(file)).filter((p) => p !== ''),
   openDialog: () => ipcRenderer.invoke('dialog:open'),
   addPaths: (paths) => ipcRenderer.invoke('session:add', paths),
+  onOpenPaths: (listener) => {
+    ipcRenderer.on('open:paths', (_event, paths: string[]) => listener(paths));
+    ipcRenderer.send('open:ready');
+  },
   removePhoto: (id) => ipcRenderer.invoke('session:remove', id),
   openPhoto: (id) => ipcRenderer.invoke('photo:open', id),
   preview: (id, op) => ipcRenderer.invoke('photo:preview', id, op),

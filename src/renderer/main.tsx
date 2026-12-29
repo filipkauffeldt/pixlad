@@ -6,7 +6,7 @@ import { App } from './App';
 import './global.css';
 import './app.css';
 import { isMac } from './flips';
-import { getState, subscribe, unexportedCount } from './store';
+import { actions, getState, subscribe, unexportedCount } from './store';
 
 // The top bar makes room for the window buttons, and they sit on the other side on a Mac.
 document.documentElement.dataset['platform'] = isMac ? 'mac' : 'other';
@@ -20,6 +20,8 @@ subscribe(() => {
     window.api.setUnexported(count);
   }
 });
+
+window.api.onOpenPaths((paths) => void actions.addPaths(paths, true));
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

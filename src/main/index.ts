@@ -69,7 +69,8 @@ openQueue.add(launchPaths);
 if (!app.requestSingleInstanceLock({ paths: launchPaths })) app.exit();
 
 app.on('second-instance', (_event, _argv, _workingDirectory, data) => {
-  openQueue.add((data as { paths: string[] }).paths);
+  const paths = (data as { paths?: unknown } | undefined)?.paths;
+  if (Array.isArray(paths)) openQueue.add(paths.filter((path) => typeof path === 'string'));
   focusWindow();
 });
 

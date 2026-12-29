@@ -109,7 +109,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $classes = 'HKCU:\Software\Classes'
           $extensions = 'jpg', 'jpeg', 'jpe', 'jfif'
-          function Get-Defaults { $extensions | ForEach-Object { "$_=" + (Get-Item "Registry::HKEY_CLASSES_ROOT\.$_" -ErrorAction SilentlyContinue).GetValue('') } }
+          function Get-Defaults { $extensions | ForEach-Object { "$_=" + [Microsoft.Win32.Registry]::GetValue("HKEY_CLASSES_ROOT\.$_", '', '') } }
           function Test-OpenWith($extension) { (Get-Item "$classes\.$extension\OpenWithProgids" -ErrorAction SilentlyContinue).Property -contains 'Pixlad.jpeg' }
           $before = Get-Defaults
           Start-Process (Get-Item "dist/pixlad-$env:PIXLAD_VERSION-win-x64.exe").FullName -ArgumentList '/S' -Wait

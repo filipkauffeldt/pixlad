@@ -274,6 +274,7 @@ const newPhoto = (info: PhotoInfo): PhotoState => ({
 
 let startupCheckDone = false;
 
+let additions: Promise<void> = Promise.resolve();
 let removalPrompts: Promise<void> = Promise.resolve();
 let answerRemoveQuestion: ((remove: boolean, dontAsk: boolean) => void) | undefined;
 
@@ -432,8 +433,16 @@ export const actions = {
   },
 
   /** Add dropped files and folders. In chunks, so the window stays responsive for hundreds. */
-  async addPaths(paths: string[], showFirst = false): Promise<void> {
+  addPaths(paths: string[], showFirst = false): Promise<void> {
     set({ adding: true });
+    const addition = additions.then(() => actions.addPathsNow(paths, showFirst));
+    additions = addition;
+    return addition.finally(() => {
+      if (additions === addition) set({ adding: false });
+    });
+  },
+
+  async addPathsNow(paths: string[], showFirst: boolean): Promise<void> {
     let shown = !showFirst;
     const refused: string[] = [];
     let duplicates = 0;
@@ -457,8 +466,6 @@ export const actions = {
       refused.push(
         `Could not add the files: ${cause instanceof Error ? cause.message : String(cause)}`,
       );
-    } finally {
-      set({ adding: false });
     }
     if (duplicates > 0) {
       notify([

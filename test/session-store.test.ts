@@ -183,4 +183,22 @@ describe('opening photos from outside the window', () => {
     expect(exportPhoto).toHaveBeenCalledTimes(1);
     expect(exportPhoto).toHaveBeenCalledWith('a', expect.anything());
   });
+
+  it('finishes one batch before the next, so the latest one is shown', async () => {
+    let finishFirst = (_: AddResult): void => undefined;
+    api.addPaths
+      .mockReturnValueOnce(new Promise<AddResult>((done) => (finishFirst = done)))
+      .mockResolvedValueOnce(added('b'));
+    const { actions, getState } = await store();
+    const first = actions.addPaths(['/photos/a.jpg'], true);
+    const second = actions.addPaths(['/photos/b.jpg'], true);
+    await Promise.resolve();
+    expect(api.addPaths).toHaveBeenCalledTimes(1);
+    finishFirst(added('a'));
+    await first;
+    expect(getState().adding).toBe(true);
+    await second;
+    expect(getState().currentId).toBe('b');
+    expect(getState().adding).toBe(false);
+  });
 });

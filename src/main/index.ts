@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Filip Kauffeldt
 import {
   app,
+  autoUpdater,
   BrowserWindow,
   dialog,
   ipcMain,
@@ -71,6 +72,8 @@ app.on('second-instance', (_event, _argv, _workingDirectory, data) => {
   openQueue.add((data as { paths: string[] }).paths);
   focusWindow();
 });
+
+autoUpdater.on('before-quit-for-update', () => app.releaseSingleInstanceLock());
 
 function focusWindow(): void {
   const window = BrowserWindow.getAllWindows()[0];

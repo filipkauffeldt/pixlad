@@ -20,6 +20,7 @@ export async function launch(
     userData?: string;
     env?: Record<string, string>;
     executablePath?: string;
+    args?: string[];
     /** Start like a new install, so the first export asks how to save. */
     firstRun?: boolean;
   } = {},
@@ -43,6 +44,7 @@ export async function launch(
       ...(options.executablePath ? [] : [root]),
       `--user-data-dir=${userData}`,
       ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
+      ...(options.args ?? []),
     ],
     env: { ...process.env, ...options.env } as Record<string, string>,
     // Playwright pretends the system is light unless told not to, which would hide the theme

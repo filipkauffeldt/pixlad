@@ -82,11 +82,14 @@ app.on('open-file', (event, path) => {
 
 autoUpdater.on('before-quit-for-update', () => app.releaseSingleInstanceLock());
 
+let windowShown = false;
+
 function focusWindow(): void {
   const window = BrowserWindow.getAllWindows()[0];
-  if (!window) return;
+  if (!window || !windowShown) return;
   if (window.isMinimized()) window.restore();
-  else if (!window.isVisible()) return;
+  if (!window.isVisible()) window.show();
+  if (process.platform === 'darwin') app.focus({ steal: true });
   window.focus();
 }
 
@@ -228,6 +231,7 @@ function createWindow(): BrowserWindow {
   window.once('ready-to-show', () => {
     if (!saved || saved.maximized) window.maximize();
     window.show();
+    windowShown = true;
   });
 
   let saveTimer: NodeJS.Timeout | undefined;

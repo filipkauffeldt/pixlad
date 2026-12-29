@@ -65,6 +65,21 @@ const launchPaths = pathsFromArguments(process.argv.slice(app.isPackaged ? 1 : 2
 const openQueue = new OpenQueue();
 openQueue.add(launchPaths);
 
+if (!app.requestSingleInstanceLock({ paths: launchPaths })) app.exit();
+
+app.on('second-instance', (_event, _argv, _workingDirectory, data) => {
+  openQueue.add((data as { paths: string[] }).paths);
+  focusWindow();
+});
+
+function focusWindow(): void {
+  const window = BrowserWindow.getAllWindows()[0];
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  else if (!window.isVisible()) return;
+  window.focus();
+}
+
 /**
  * A file shipped with the app: in a packaged build it is in the resources folder, from the source
  * tree it is found by walking up from the bundle to `fromSource` (relative to the project root).

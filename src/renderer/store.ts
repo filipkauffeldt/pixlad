@@ -185,6 +185,9 @@ export const subscribe = (l: () => void): (() => void) => {
 };
 export const useApp = (): AppState => useSyncExternalStore(subscribe, getState, getState);
 
+const isAsking = (s: AppState): boolean =>
+  [s.exportChoice, s.overwriteConfirm, s.removePhotoQuestion, s.removeQuestion].some(Boolean);
+
 /** Resolves once `ready` holds, checked after every change to the state. */
 const until = (ready: () => boolean): Promise<void> =>
   new Promise((resolve) => {
@@ -271,6 +274,7 @@ const newPhoto = (info: PhotoInfo): PhotoState => ({
 
 let startupCheckDone = false;
 
+let additions: Promise<void> = Promise.resolve();
 let removalPrompts: Promise<void> = Promise.resolve();
 let answerRemoveQuestion: ((remove: boolean, dontAsk: boolean) => void) | undefined;
 
@@ -429,8 +433,17 @@ export const actions = {
   },
 
   /** Add dropped files and folders. In chunks, so the window stays responsive for hundreds. */
-  async addPaths(paths: string[]): Promise<void> {
+  addPaths(paths: string[], showFirst = false): Promise<void> {
     set({ adding: true });
+    const addition = additions.then(() => actions.addPathsNow(paths, showFirst));
+    additions = addition;
+    return addition.finally(() => {
+      if (additions === addition) set({ adding: false });
+    });
+  },
+
+  async addPathsNow(paths: string[], showFirst: boolean): Promise<void> {
+    let shown = !showFirst;
     const refused: string[] = [];
     let duplicates = 0;
     try {
@@ -444,13 +457,15 @@ export const actions = {
             currentId: s.currentId ?? result.photos[0]!.id,
           }));
         }
+        if (!shown && result.firstId) {
+          shown = true;
+          if (!isAsking(state)) actions.select(result.firstId);
+        }
       }
     } catch (cause) {
       refused.push(
         `Could not add the files: ${cause instanceof Error ? cause.message : String(cause)}`,
       );
-    } finally {
-      set({ adding: false });
     }
     if (duplicates > 0) {
       notify([
@@ -710,9 +725,8 @@ export const actions = {
     return result.ok;
   },
 
-  async exportCurrent(confirmed = false): Promise<void> {
-    const id = state.currentId;
-    const photo = currentPhoto(state);
+  async exportCurrent(confirmed = false, id = state.currentId): Promise<void> {
+    const photo = state.photos.find((p) => p.info.id === id);
     if (!id || !photo || !hasMosaic(photo) || photo.status === 'exporting') return;
     // Outlines still coming in would be missing from the file.
     if (state.tracing?.photoId === id) return;
@@ -733,10 +747,11 @@ export const actions = {
    */
   async chooseExportTarget(target: ExportTarget): Promise<void> {
     const choice = state.exportChoice;
+    const id = state.currentId;
     set({ exportChoice: undefined });
     await actions.setExportTarget(target);
     if (choice?.anchor === 'all') await actions.exportAll(true);
-    else await actions.exportCurrent(true);
+    else await actions.exportCurrent(true, id);
   },
 
   cancelExportChoice: (): void => set({ exportChoice: undefined }),

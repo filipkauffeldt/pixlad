@@ -116,3 +116,89 @@ describe('removing a photo from the session', () => {
     expect(api.removePhoto).toHaveBeenCalledWith('a');
   });
 });
+
+describe('opening photos from outside the window', () => {
+  const added = (...ids: string[]): AddResult => ({
+    photos: ids.map((id) => photo(id)),
+    refused: [],
+    duplicates: 0,
+    firstId: ids[0],
+  });
+
+  it('shows the first of the new photos', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b', 'c'));
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg']);
+    await actions.addPaths(['/photos/b.jpg', '/photos/c.jpg'], true);
+    expect(getState().photos.map((p) => p.info.id)).toEqual(['a', 'b', 'c']);
+    expect(getState().currentId).toBe('b');
+  });
+
+  it('shows a photo that is already in the session', async () => {
+    api.addPaths
+      .mockResolvedValueOnce(added('a', 'b'))
+      .mockResolvedValueOnce({ photos: [], refused: [], duplicates: 1, firstId: 'b' });
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg', '/photos/b.jpg']);
+    await actions.addPaths(['/photos/b.jpg'], true);
+    expect(getState().currentId).toBe('b');
+  });
+
+  it('stays on the current photo while a question about it is open', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b'));
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg']);
+    actions.addShape(rect, 'add');
+    actions.remove('a');
+    await actions.addPaths(['/photos/b.jpg'], true);
+    expect(getState().photos).toHaveLength(2);
+    expect(getState().currentId).toBe('a');
+  });
+
+  it('shows the first photo of the first chunk only', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b'));
+    const { actions, getState } = await store();
+    await actions.addPaths(
+      Array.from({ length: 26 }, (_, i) => `/photos/${i}.jpg`),
+      true,
+    );
+    expect(getState().currentId).toBe('a');
+  });
+
+  it('exports the photo the choice was made for when another one opens meanwhile', async () => {
+    api.addPaths.mockResolvedValueOnce(added('a')).mockResolvedValueOnce(added('b'));
+    const exportPhoto = vi.fn(async () => ({ ok: false, message: 'stopped' }));
+    let saved = (): void => undefined;
+    const setExportTarget = vi.fn(() => new Promise<void>((done) => (saved = done)));
+    Object.assign(api, { exportPhoto, setExportTarget });
+    const { actions, getState } = await store();
+    await actions.addPaths(['/photos/a.jpg']);
+    actions.addShape(rect, 'add');
+    const exporting = actions.chooseExportTarget('overwrite');
+    await actions.addPaths(['/photos/b.jpg'], true);
+    expect(getState().currentId).toBe('b');
+    actions.addShape(rect, 'add');
+    saved();
+    await exporting;
+    expect(exportPhoto).toHaveBeenCalledTimes(1);
+    expect(exportPhoto).toHaveBeenCalledWith('a', expect.anything());
+  });
+
+  it('finishes one batch before the next, so the latest one is shown', async () => {
+    let finishFirst = (_: AddResult): void => undefined;
+    api.addPaths
+      .mockReturnValueOnce(new Promise<AddResult>((done) => (finishFirst = done)))
+      .mockResolvedValueOnce(added('b'));
+    const { actions, getState } = await store();
+    const first = actions.addPaths(['/photos/a.jpg'], true);
+    const second = actions.addPaths(['/photos/b.jpg'], true);
+    await Promise.resolve();
+    expect(api.addPaths).toHaveBeenCalledTimes(1);
+    finishFirst(added('a'));
+    await first;
+    expect(getState().adding).toBe(true);
+    await second;
+    expect(getState().currentId).toBe('b');
+    expect(getState().adding).toBe(false);
+  });
+});

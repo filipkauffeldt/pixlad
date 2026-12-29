@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Filip Kauffeldt
 import {
   app,
+  autoUpdater,
   BrowserWindow,
   dialog,
   ipcMain,
@@ -38,7 +39,9 @@ import {
 import { parseVersion } from '../shared/version';
 import { chooseEditPath, type WrittenEdit } from './edit-path';
 import { Limiter, WorkerClient } from './pool';
+import { pathsFromArguments } from './launch-arguments';
 import { parseNotices } from './notices';
+import { OpenQueue } from './open-queue';
 import { Session } from './session';
 import { ThumbCache } from './thumb-cache';
 import { onScreen } from './window-state';
@@ -52,9 +55,43 @@ const MODEL_FILE = 'face_detection_yunet_2026may.onnx';
 const PARTITION = 'pixlad'; // no "persist:" prefix: Chromium keeps nothing on disk for it
 
 app.setName('Pixlad');
+if (!app.isPackaged && !app.commandLine.hasSwitch('user-data-dir')) {
+  app.setPath('userData', join(app.getPath('appData'), 'Pixlad Dev'));
+}
 protocol.registerSchemesAsPrivileged([
   { scheme: 'pixlad', privileges: { standard: true, secure: true, supportFetchAPI: true } },
 ]);
+
+const launchPaths = pathsFromArguments(process.argv.slice(app.isPackaged ? 1 : 2), process.cwd());
+const openQueue = new OpenQueue();
+openQueue.add(launchPaths);
+
+if (!app.requestSingleInstanceLock({ paths: launchPaths })) app.exit();
+
+app.on('second-instance', (_event, _argv, _workingDirectory, data) => {
+  const paths = (data as { paths?: unknown } | undefined)?.paths;
+  if (Array.isArray(paths)) openQueue.add(paths.filter((path) => typeof path === 'string'));
+  focusWindow();
+});
+
+app.on('open-file', (event, path) => {
+  event.preventDefault();
+  openQueue.add([path]);
+  focusWindow();
+});
+
+autoUpdater.on('before-quit-for-update', () => app.releaseSingleInstanceLock());
+
+let windowShown = false;
+
+function focusWindow(): void {
+  const window = BrowserWindow.getAllWindows()[0];
+  if (!window || !windowShown) return;
+  if (window.isMinimized()) window.restore();
+  if (!window.isVisible()) window.show();
+  if (process.platform === 'darwin') app.focus({ steal: true });
+  window.focus();
+}
 
 /**
  * A file shipped with the app: in a packaged build it is in the resources folder, from the source
@@ -194,6 +231,7 @@ function createWindow(): BrowserWindow {
   window.once('ready-to-show', () => {
     if (!saved || saved.maximized) window.maximize();
     window.show();
+    windowShown = true;
   });
 
   let saveTimer: NodeJS.Timeout | undefined;
@@ -257,6 +295,11 @@ function registerIpc(): void {
       ? await dialog.showOpenDialog(window, options)
       : await dialog.showOpenDialog(options);
     return result.canceled ? [] : result.filePaths;
+  });
+  ipcMain.on('open:ready', (event) => {
+    openQueue.connect((paths) => {
+      if (!event.sender.isDestroyed()) event.sender.send('open:paths', paths);
+    });
   });
   ipcMain.handle('session:add', (_e, paths: string[]) => session.add(paths));
   ipcMain.handle('session:remove', (_e, id: string) => {

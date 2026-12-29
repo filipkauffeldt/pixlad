@@ -43,6 +43,16 @@ Releases are unsigned.
 - On Fedora, RHEL, and openSUSE, install the `.rpm` with `sudo dnf install ./pixlad-*.rpm`.
 - On other Linux distros, run `chmod +x pixlad-*.AppImage`, then launch it.
 
+## Opening photos from other apps
+
+Pixlad takes photos and folders as arguments:
+
+```sh
+pixlad photo-1.jpg photo-2.jpg path/to/folder
+```
+
+If Pixlad is already running, the photos are added to the open window. File managers list Pixlad under **Open with** for JPEG files. The `.AppImage` is not installed, so it does not appear there by itself. On macOS, use `open -a Pixlad photo-1.jpg`. On Windows, pass the photos to `Pixlad.exe`.
+
 ## Building from source
 
 Requires Node.js 24 and pnpm 12.

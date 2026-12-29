@@ -54,6 +54,9 @@ const MODEL_FILE = 'face_detection_yunet_2026may.onnx';
 const PARTITION = 'pixlad'; // no "persist:" prefix: Chromium keeps nothing on disk for it
 
 app.setName('Pixlad');
+if (!app.isPackaged && !app.commandLine.hasSwitch('user-data-dir')) {
+  app.setPath('userData', join(app.getPath('appData'), 'Pixlad Dev'));
+}
 protocol.registerSchemesAsPrivileged([
   { scheme: 'pixlad', privileges: { standard: true, secure: true, supportFetchAPI: true } },
 ]);

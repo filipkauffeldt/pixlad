@@ -63,6 +63,11 @@ mac:
     - target: dmg
       arch: arm64
   category: public.app-category.photography
+  fileAssociations:
+    - ext: [jpg, jpeg, jpe, jfif]
+      name: JPEG image
+      role: Editor
+      rank: Alternate
   icon: build/icon.png
   # Ad-hoc signing, which Apple Silicon requires. No Developer ID, so no notarization.
   identity: '-'

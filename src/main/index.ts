@@ -73,6 +73,12 @@ app.on('second-instance', (_event, _argv, _workingDirectory, data) => {
   focusWindow();
 });
 
+app.on('open-file', (event, path) => {
+  event.preventDefault();
+  openQueue.add([path]);
+  focusWindow();
+});
+
 autoUpdater.on('before-quit-for-update', () => app.releaseSingleInstanceLock());
 
 function focusWindow(): void {

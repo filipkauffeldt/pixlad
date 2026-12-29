@@ -103,6 +103,25 @@ jobs:
           grep -qx "version: $PIXLAD_VERSION" dist/latest.yml
       - name: Smoke test the packaged app
         run: pnpm test:package
+      - name: Check that the installer adds Open with and keeps the default JPEG app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $classes = 'HKCU:\Software\Classes'
+          $extensions = 'jpg', 'jpeg', 'jpe', 'jfif'
+          function Get-Defaults { $extensions | ForEach-Object { "$_=" + (Get-Item "Registry::HKEY_CLASSES_ROOT\.$_" -ErrorAction SilentlyContinue).GetValue('') } }
+          function Test-OpenWith($extension) { (Get-Item "$classes\.$extension\OpenWithProgids" -ErrorAction SilentlyContinue).Property -contains 'Pixlad.jpeg' }
+          $before = Get-Defaults
+          Start-Process (Get-Item "dist/pixlad-$env:PIXLAD_VERSION-win-x64.exe").FullName -ArgumentList '/S' -Wait
+          if (Compare-Object $before (Get-Defaults)) { throw 'The installer changed the default JPEG app' }
+          foreach ($extension in $extensions) { if (-not (Test-OpenWith $extension)) { throw ".$extension does not list Pixlad" } }
+          $command = (Get-Item "$classes\Pixlad.jpeg\shell\open\command").GetValue('')
+          if ($command -notmatch '^"(.+Pixlad\.exe)" "%1"$') { throw "Unexpected command: $command" }
+          $folder = Split-Path $Matches[1]
+          if (-not (Test-Path $Matches[1])) { throw "Nothing is installed at $folder" }
+          Start-Process "$folder\Uninstall Pixlad.exe" -ArgumentList '/S', "_?=$folder" -Wait
+          foreach ($extension in $extensions) { if (Test-OpenWith $extension) { throw ".$extension still lists Pixlad" } }
+          if (Test-Path "$classes\Pixlad.jpeg") { throw 'The uninstaller left Pixlad.jpeg behind' }
       - name: Package sizes
         run: ls -lh dist/*.exe
       - name: Upload to the draft release

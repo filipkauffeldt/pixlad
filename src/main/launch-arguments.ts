@@ -18,7 +18,10 @@ export function pathsFromArguments(
   userArguments: readonly string[],
   workingDirectory: string,
 ): string[] {
-  return userArguments
-    .filter((argument) => argument !== '' && !argument.startsWith('-'))
+  const separator = userArguments.indexOf('--');
+  const end = separator < 0 ? userArguments.length : separator;
+  const beforeSeparator = userArguments.slice(0, end).filter((a) => !a.startsWith('-'));
+  return [...beforeSeparator, ...userArguments.slice(end + 1)]
+    .filter((argument) => argument !== '')
     .map((argument) => toPath(argument, workingDirectory));
 }

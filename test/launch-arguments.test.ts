@@ -31,4 +31,11 @@ describe('paths from launch arguments', () => {
     const args = ['--updated', '--user-data-dir=/tmp/x', '-n', '', 'a.jpg'];
     expect(pathsFromArguments(args, folder)).toEqual([join(folder, 'a.jpg')]);
   });
+
+  it('takes everything after -- as a file, also when it starts with a dash', () => {
+    expect(pathsFromArguments(['-n', 'a.jpg', '--', '-b.jpg'], folder)).toEqual([
+      join(folder, 'a.jpg'),
+      join(folder, '-b.jpg'),
+    ]);
+  });
 });

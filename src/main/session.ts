@@ -138,6 +138,7 @@ export class Session {
       ...notes,
       ...rejected.map(({ name, reason }) => ({ name, reason })),
     ];
-    return { photos, refused, duplicates };
+    const firstId = files.map((p) => this.byPath.get(p)).find((id) => id && this.photos.has(id));
+    return { photos, refused, duplicates, ...(firstId && { firstId }) };
   }
 }

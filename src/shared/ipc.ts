@@ -24,6 +24,7 @@ export interface AddResult {
   refused: Refusal[];
   /** How many of the given files were already in the session and skipped. */
   duplicates: number;
+  firstId?: string;
 }
 
 export interface PreviewPatch {

@@ -61,6 +61,19 @@ describe('adding files to a session', () => {
     expect(second.duplicates).toBe(1);
   });
 
+  it('names the first given photo, whether it is new or already there', async () => {
+    const jpeg = await encodeJpeg(syntheticPhoto(32, 24));
+    const [a, b] = [join(dir, 'first-a.jpg'), join(dir, 'first-b.jpg')];
+    await writeFile(a, jpeg);
+    await writeFile(b, jpeg);
+    const session = new Session();
+    const added = await session.add([join(dir, 'missing.jpg'), a]);
+    expect(added.firstId).toBe(added.photos[0]!.id);
+    const again = await session.add([a, b]);
+    expect(again.firstId).toBe(added.photos[0]!.id);
+    expect((await session.add([join(dir, 'missing.jpg')])).firstId).toBeUndefined();
+  });
+
   it('takes the JPEGs directly in a dropped folder, in name order, and says subfolders are not included', async () => {
     const folder = join(dir, 'shoot');
     await mkdir(join(folder, 'nested'), { recursive: true });
